@@ -209,9 +209,12 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
   gives `low`. The template has no level without reasoning, so thinking cannot be switched off.
 - The model card says it was trained on sequences of 2048 tokens. Longer prompts run; their quality is not measured
   here beyond one check: a number hidden in the middle of a 65397-token prompt was found.
-- The recurrent state and the K/V cannot be cut back. A request reuses the cache only when its prompt starts with
-  every token fed before, otherwise the prompt is read again from the start. The template leaves the thinking out of
-  an earlier answer, so a second turn in `serve` usually reads the whole conversation again; `chat` keeps the
+- The recurrent state cannot be cut back, so `serve` keeps checkpoints, as llama.cpp's server does: the state at the
+  end of each prompt, at the start of its last user or tool message and, when 8192 tokens or more are read before it,
+  4 tokens before its end; up to 8 of about 32 MB each in RAM, thinned out as llama.cpp does. A request reads on
+  from the model's state when its prompt starts with every token fed before, else from the newest checkpoint its
+  prompt starts with, else from the start. So the second turn of a chat reads only its new tokens although the
+  template leaves the thinking out of the earlier answer, and the same request again reads nothing. `chat` keeps the
   cache and the thinking.
 - Vulkan was run; CUDA and HIP were not.
 - A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 values an E4M3 value
@@ -338,6 +341,9 @@ scores in two blocks, decode tokens and another chunk after them, a reset, a con
 once, within 0.2% of the logit range and with no stage fallen back to the CPU, a second time with most routed experts
 staged (streamed through the slots, the rarely used ones on the CPU), and a third time with those in the host-visible
 arena, followed by loads without and with it that must each decide about it afresh.
+`tests/nemochonk_checkpoint.rs` (the real model, `STRATA_NEMOCHONK_MODEL`) restores a checkpoint after 16 decode tokens,
+under and past 2048 keys and taken after a decode token, and requires the continuation's logits bit for bit as read on
+from the checkpoint directly and as read afresh, with the expert cache held as filled first (`STRATA_NEMO_NOADMIT`).
 `score` on 48 teacher-forced tokens after a 1024-token prompt gives the CPU's top token 48 times out of 48 with the
 prompt-chunk path (47 of 48 with the CPU path for the recurrent layers and attention); the mean gap of the top token's
 log-probability to the CPU is 0.033 against 0.028. `STRATA_NEMO_CPUMIN` moves a few experts' arithmetic from the
