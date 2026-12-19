@@ -142,10 +142,10 @@ fn nemo_gdp_chunk_matches_host() {
             for x in &mut qkv[t * ch + v * h * dk + hd * dk..][..dk] { *x *= f; }
         } } }
         let (qb, alb, beb, gtb) = (common::up(g, &qkv), common::up(g, &al), common::up(g, &be), common::up(g, &gt));
-        let (mb, ob) = (g.zeros::<f32>(nt * ch).unwrap(), g.zeros::<f32>(nt * h * dv).unwrap());
+        let (mb, ob, rb) = (g.zeros::<f32>(nt * ch).unwrap(), g.zeros::<f32>(nt * h * dv).unwrap(), g.zeros::<f32>(nt * h * 16).unwrap());
         g.nemo_conv_chunk(qb.addr(), cb.addr(), wb.addr(), mb.addr(), ch, nt, h * (1 + r)).unwrap();
         g.nemo_conv_state(qb.addr(), cb.addr(), ch, nt).unwrap();
-        g.nemo_gdp_scan(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
+        g.nemo_gdp_scan(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), rb.addr(), h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
         // Host: conv, l2 norm of q and the k updates, then the core per token.
         let inp: Vec<f32> = hc.iter().chain(&qkv).copied().collect();
         let mut mixed = vec![0f32; nt * ch];

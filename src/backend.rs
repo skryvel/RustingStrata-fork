@@ -515,9 +515,10 @@ pub trait Backend: Send {
         anyhow::bail!("{}: nemo_conv_state not implemented", self.name())
     }
     /// `nemo_gdp` for `nt` tokens in one launch: `mixed` [nt][ch] (conv output, q and k normalized), `al` [nt][h], `be` [nt][r * h],
-    /// `gt` [nt][h * dv]; the state `s` goes through all the tokens; `o` is [nt][h * dv].
+    /// `gt` [nt][h * dv]; the state `s` goes through all the tokens; `o` is [nt][h * dv]; `rec` [nt][h][16] is scratch for
+    /// the per-token records the scan reads (decay, betas, the keys' and query's inner products).
     #[allow(clippy::too_many_arguments)]
-    fn nemo_gdp_scan(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
+    fn nemo_gdp_scan(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _rec: u64,
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_scan not implemented", self.name())
     }

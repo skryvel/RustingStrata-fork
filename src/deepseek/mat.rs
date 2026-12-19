@@ -2304,16 +2304,16 @@ pub(crate) mod dev {
             if nt == 0 || x.len() % nt != 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (owned, ts) = self.tensors(p, &[&all])?;
             let (n_in, ch) = (x.len() / nt, h * (dk + r * (dk + dv)));
-            // Scratch floats: x, qkv, conv out, alpha, beta, gate, read, y (each a block of nt rows).
-            let sizes = [n_in, ch, ch, h, r * h, h * dv, h * dv, o.rows];
+            // Scratch floats: x, qkv, conv out, alpha, beta, gate, read, y, the scan's records (each a block of nt rows).
+            let sizes = [n_in, ch, ch, h, r * h, h * dv, h * dv, o.rows, 16 * h];
             let total: usize = sizes.iter().map(|s| s * nt).sum();
             let mut sc = self.nemo_scratch.lock().unwrap();
             if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
             let base = sc.as_ref()?.addr();
-            let mut at = [0u64; 8];
+            let mut at = [0u64; 9];
             let mut off = 0u64;
             for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
-            let [xa, qkv, mixed, al, be, gt, rd, ya] = at;
+            let [xa, qkv, mixed, al, be, gt, rd, ya, rec] = at;
             p.be.put(x, sc.as_ref()?, 0).ok()?;
             // (matrix, output address, output row stride)
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
@@ -2322,7 +2322,7 @@ pub(crate) mod dev {
             }
             p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
             p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
-            p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
             if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, ya, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, ya, o.rows, 0).ok()?; }
             trip();
             let y = p.be.get(sc.as_ref()?, (ya - base) as usize / 4, nt * o.rows).ok();
@@ -2338,23 +2338,23 @@ pub(crate) mod dev {
             if nt == 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (owned, ts) = self.tensors(p, &[&all])?;
             let ch = h * (dk + r * (dk + dv));
-            // Scratch floats: qkv, conv out, alpha, beta, gate, read (each a block of nt rows).
-            let sizes = [ch, ch, h, r * h, h * dv, h * dv];
+            // Scratch floats: qkv, conv out, alpha, beta, gate, read, the scan's records (each a block of nt rows).
+            let sizes = [ch, ch, h, r * h, h * dv, h * dv, 16 * h];
             let total: usize = sizes.iter().map(|s| s * nt).sum();
             let mut sc = self.nemo_scratch.lock().unwrap();
             if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
             let base = sc.as_ref()?.addr();
-            let mut at = [0u64; 6];
+            let mut at = [0u64; 7];
             let mut off = 0u64;
             for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
-            let [qkv, mixed, al, be, gt, rd] = at;
+            let [qkv, mixed, al, be, gt, rd, rec] = at;
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
             for (i, (yo, st)) in outs.iter().enumerate() {
                 if nt <= 4 { p.be.gemvn(&ts[i], x, n_in, *yo, *st, nt).ok()?; } else { p.be.gemm_dense(&ts[i], nt, x, n_in, *yo, *st, 0).ok()?; }
             }
             p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
             p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
-            p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
             if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0).ok()?; }
             // All seven matrices are resident: `owned` holds no staged copy the launches would read.
             drop(owned);
