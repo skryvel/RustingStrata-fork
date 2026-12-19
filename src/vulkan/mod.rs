@@ -252,6 +252,9 @@ struct Inner {
     freed: crate::hip::RecentFrees,
     /// `--vram-margin` in bytes (`Backend::set_vram_margin`): device-local VRAM `alloc` keeps free. 0: no floor.
     margin: std::sync::atomic::AtomicUsize,
+    /// `Inner::check_budget`: what other processes held of the device-local heap at the first check (None before it),
+    /// and the shortfall of the last warning (0: none yet).
+    overcommit: Mutex<(Option<u64>, u64)>,
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
@@ -772,7 +775,7 @@ impl Vk {
         let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, sel1024, vote, dp_tile, coop_i8, coop_f8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, sel1024, vote, dp_tile, coop_i8, coop_f8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -860,6 +863,7 @@ impl Inner {
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut last_err = anyhow::anyhow!("no matching memory type for {bytes} bytes");
         let mut mem_ok = None;
+        let mut ty = 0;
         'outer: for want in candidates {
             for i in 0..self.mem.memory_type_count {
                 if req.memory_type_bits & (1 << i) != 0 && ok(self.mem.memory_types[i as usize].property_flags, want) {
@@ -869,7 +873,7 @@ impl Inner {
                             None,
                         )
                     } {
-                        Ok(m) => { mem_ok = Some(m); break 'outer; }
+                        Ok(m) => { (mem_ok, ty) = (Some(m), i); break 'outer; }
                         Err(e) => last_err = anyhow::Error::from(e).context(format!("allocate {bytes} bytes")),
                     }
                 }
@@ -877,7 +881,33 @@ impl Inner {
         }
         let mem = match mem_ok { Some(m) => m, None => { unsafe { self.dev.destroy_buffer(buf, None) }; return Err(last_err); } };
         unsafe { self.dev.bind_buffer_memory(buf, mem, 0) }?;
+        let h = self.mem.memory_types[ty as usize].heap_index as usize;
+        if self.budget && !self.igpu && req.size >= 1 << 20 && self.mem.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            self.check_budget(h, req.size);
+        }
         Ok((buf, mem))
+    }
+
+    /// A warning when an allocation of `bytes` has left device-local heap `h` short, and again each time the shortfall
+    /// has grown by a further 256 MiB: the kernel driver then keeps buffers in system memory, where the kernels read
+    /// them over PCIe. Short is this process's usage past the `VK_EXT_memory_budget` budget, or, as RADV's budget
+    /// grows by what the kernel moved out (it is the usage plus what the kernel has free), the heap less the budget
+    /// fallen below what other processes held at the first check. Other processes that free VRAM after it hide a
+    /// shortfall of that size.
+    fn check_budget(&self, h: usize, bytes: u64) {
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pd, &mut p) };
+        let _ = p;
+        let (used, budget, heap) = (b.heap_usage[h], b.heap_budget[h], self.mem.memory_heaps[h].size);
+        let mut oc = self.overcommit.lock().unwrap_or_else(|e| e.into_inner());
+        let others = *oc.0.get_or_insert(heap.saturating_sub(budget));
+        let short = used.saturating_sub(budget).max(others.saturating_sub(heap.saturating_sub(budget)));
+        if short >= (128 << 20).max(oc.1 + (256 << 20) * (oc.1 > 0) as u64) {
+            oc.1 = short;
+            crate::say!("warning: VRAM overcommitted by about {} MiB (this process {} MiB, others {} MiB, heap {} MiB, after allocating {} MiB); \
+                the driver keeps buffers in system memory: lower STRATA_DS_GPU_EXPERTS or the chunk size", short >> 20, used >> 20, others >> 20, heap >> 20, bytes >> 20);
+        }
     }
 
     /// Where ops record: the graph being recorded, else the open command buffer.
