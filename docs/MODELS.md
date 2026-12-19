@@ -250,7 +250,15 @@ How it runs on the GPU:
   instead of the host copying it through the staging slots; the CPU expert paths read the same copy. The rest of the
   file stays mapped. It costs RAM for those experts (48 GB of the MXFP4 file's on a 64 GB machine) and load time
   to read them, and their pages leave the page cache, so before a later run without
-  `--arena`, `cat` the file to `/dev/null`. Experts that do not fit keep the old path. With a transfer queue the copies to the card
+  `--arena`, `cat` the file to `/dev/null`. Experts that do not fit keep the old path. With every expert in the arena
+  (on one GPU) a prompt borrows the expert cache instead, after Basalt's prompt path: at its first chunk each MoE
+  layer keeps the same number of its most recently used experts in VRAM, as many as leave room for two layers'
+  staging of all the other experts, and the slots of the rest become that staging (with new buffers for what they do
+  not cover). Each chunk then copies every MoE layer's off-card experts, whatever the router picks, from the arena in
+  one batch on the transfer queue two layers ahead, and a layer's experts wait only for their layer's copy; no expert
+  runs on the CPU there (`STRATA_NEMO_CPUMIN` applies to the slot path only). When decode resumes the slots get their
+  experts back and the room left takes the experts the prompt used most (once per prompt). With a transfer queue the
+  copies to the card
   run at the same time as the compute, so the prompt runs faster; RADV offers it with
   `RADV_EXPERIMENTAL=transfer_queue` or the driconf option `radv_enable_transfer_queue=true`. MXFP4 experts run on
   8-bit float cooperative matrices where the device has E4M3 x E5M2 ones (VK_EXT_shader_float8; RDNA4 on RADV):

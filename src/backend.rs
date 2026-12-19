@@ -48,6 +48,8 @@ impl GpuTensor {
     /// `rows` x `cols` of `ty` stored in `buf` from its start.
     pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
+    /// The buffer that holds the tensor.
+    pub fn buf(&self) -> &Buf { &self._buf }
     pub fn bytes(&self) -> usize { self.ty.row_bytes(self.cols as u64) * self.rows }
 }
 
@@ -244,6 +246,8 @@ pub trait Backend: Send {
     fn memset(&self, dst: &Buf) -> anyhow::Result<()>;
     /// Free and total device memory in bytes.
     fn mem_info(&self) -> anyhow::Result<(usize, usize)>;
+    /// This process's device memory in use, as the driver counts it; None when unknown.
+    fn mem_used(&self) -> Option<usize> { None }
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
     /// `sync`, and the memory of dropped buffers is free for other programs after it.
@@ -267,6 +271,13 @@ pub trait Backend: Send {
     /// Whether `pin_host` should be given only the experts that can stage (layers with experts outside the slots):
     /// true where registering may copy the pages into RAM (CUDA's fallback for a read-only mapping).
     fn pin_cold_only(&self) -> bool { false }
+    /// Device-to-device copies (source address, destination address, bytes) on the queue of `htod_side`, ordered by
+    /// the marks: they start after the point the last `side_waits` named; `side_mark` marks their end. A backend with
+    /// one queue copies in order with its kernels.
+    fn dtod_side_many(&self, copies: &[(u64, u64, usize)]) -> anyhow::Result<()> {
+        for &(s, d, n) in copies { self.dtod(&Buf::new(s, n, ()), 0, &Buf::new(d, n, ()), 0, n)?; }
+        Ok(())
+    }
     fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
     fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
     fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }

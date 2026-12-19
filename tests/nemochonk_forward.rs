@@ -203,6 +203,7 @@ fn gpu_prompt_path_matches_host() {
     let path = dir.join("tiny_nemochonk.gguf");
     build(&path);
     let mode = std::env::var("NEMO_TEST_STAGED").ok();
+    // `arena`: the arena, the prompt borrowing the expert cache; `1`: no arena, the staged experts through the slots.
     let (staged, with_arena) = (mode.is_some(), mode.as_deref() == Some("arena"));
     let open = |p: &std::path::Path, arena: bool| Gguf::open_with_moe_options(p,
         rusting_strata::gguf::MoeOptions { arena, vk_arena: arena, ..Default::default() }).unwrap();
@@ -218,7 +219,10 @@ fn gpu_prompt_path_matches_host() {
     let gpu = session(&g, &mut m);
     let (slots, cpu) = rusting_strata::nemochonk::forward::dev_chunk_staged();
     eprintln!("staged experts of on-card chunks: {slots} through the slots, {cpu} on the CPU");
-    if staged { assert!(slots > 0 && cpu > 0, "staged experts: {slots} through the slots, {cpu} on the CPU"); }
+    let lent = rusting_strata::nemochonk::forward::dev_chunk_lent();
+    eprintln!("MoE layers of on-card chunks from the borrowed expert cache: {lent}");
+    if with_arena { assert!(lent > 0 && slots == 0 && cpu == 0, "borrowed: {lent} layers, {slots} experts through the slots, {cpu} on the CPU"); }
+    else if staged { assert!(slots > 0 && cpu > 0 && lent == 0, "staged experts: {slots} through the slots, {cpu} on the CPU, {lent} layers borrowed"); }
     if with_arena { eprintln!("arena: {:?} (experts, bytes, cap)", rusting_strata::deepseek::mat::arena_stats()); }
     // A stage that fell back to the CPU would make the comparison host against host.
     let fell = rusting_strata::nemochonk::forward::cpu_fallbacks();

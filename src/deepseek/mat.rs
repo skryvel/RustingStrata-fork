@@ -113,6 +113,12 @@ pub(crate) mod dev {
         /// Homes in host-visible memory for streamed experts (`--arena`, `set_expert_arena`), filled at load (`arena_fill`) or on
         /// first use.
         arena: Mutex<Arena>,
+        /// Expert slots lent to a prompt (`lend`): (tensor id, file address, the slot, last use, uses) each, put back
+        /// by `restore`. While some are lent, a miss takes no free room.
+        lent: Vec<(u32, usize, GpuTensor, u64, f32)>,
+        lending: bool,
+        /// The first GPU's free bytes when it was opened: what this process may hold there (`room_left`).
+        free0: usize,
     }
     /// Streamed experts' homes in host memory the GPU copies from (`Backend::alloc_host_mapped`), so a staged expert
     /// goes to its slot by a GPU copy instead of a host memcpy into the staging ring. Blocks of up to `ARENA_BLOCK`,
@@ -954,7 +960,7 @@ pub(crate) mod dev {
                 total -= p.budget;
             }
         }
-        Some(Dev { parts, deepseek: layer_bytes.is_some(), ..Default::default() })
+        Some(Dev { parts, deepseek: layer_bytes.is_some(), free0: free.first().copied().unwrap_or(0), ..Default::default() })
     }
     /// One buffer for sections of these byte sizes, and the offset of each (a multiple of 16): the part's scratch,
     /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
@@ -1075,6 +1081,115 @@ pub(crate) mod dev {
             Some(id)
         }
         pub(crate) fn tensor(&self, i: u32) -> &GpuTensor { &self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize] }
+        /// The last use of the VRAM slot of the expert matrix at `data` and its device address; None without one.
+        pub fn slot_of(&self, data: &[u8]) -> Option<(u64, u64)> {
+            let &p = self.ex.get(&(data.as_ptr() as usize))?;
+            let (id, _, now, _) = self.exs[p];
+            if self.pending.contains(&id) || self.pinned.contains(&self.exs[p].1) || gpu_of(id) != 0 { return None; }
+            Some((now, self.tensor(id).ptr))
+        }
+        /// Lend the VRAM slots of the expert matrices `ms` (those that have one, on the first GPU) to a prompt, which
+        /// writes its own data into them: they leave the cache, keeping their memory, until `restore`. Until then a miss
+        /// takes no free room. Returns each lent slot's (bytes, device address).
+        pub fn lend(&mut self, ms: &[&[u8]]) -> Vec<(usize, u64)> {
+            if self.parts.is_empty() || self.parts[0].be.sync().is_err() { return vec![]; }
+            self.reclaim();
+            self.lending = true;
+            let mut out = vec![];
+            for m in ms {
+                let k = m.as_ptr() as usize;
+                let Some(&p) = self.ex.get(&k) else { continue };
+                let (i, _, now, uses) = self.exs[p];
+                if gpu_of(i) != 0 || self.pinned.contains(&k) || self.pending.contains(&i) { continue; }
+                self.ex.remove(&k);
+                self.exs.swap_remove(p);
+                if p < self.exs.len() { self.ex.insert(self.exs[p].1, p); }
+                // The slot index stays taken (tensor ids are positions in `ts`) until `restore` puts the slot back.
+                let t = &mut self.parts[0].ts[(i & (1 << SHIFT) - 1) as usize];
+                let t = std::mem::replace(t, GpuTensor::new(t.ty, 0, 0, Buf::new(0, 0, ())));
+                out.push((m.len(), t.ptr));
+                self.parts[0].bytes -= m.len();
+                self.lent.push((i, k, t, now, uses));
+            }
+            out
+        }
+        /// Put the lent slots back (`lend`): each expert matrix is copied in again from its home in the arena (from
+        /// the mapped file without one), into its own slot, with its last use and use count. Then `fill` (file address,
+        /// bytes, type, rows, cols, scale of expert matrices, most wanted first) takes the budget's room that is left,
+        /// into the buffers of `spare` of the same size first. Returns the bytes copied in.
+        /// SAFETY: every file address (lent or in `fill`) must still be mapped: the caller lends only matrices of a
+        /// model that restores, or drops the lent slots (`forget_lent`), before it unmaps its file.
+        pub unsafe fn restore(&mut self, fill: &[(usize, usize, GgmlType, usize, usize, f32)], spare: Vec<Buf>) -> usize {
+            self.reclaim();
+            self.lending = false;
+            if self.parts.is_empty() { self.lent.clear(); return 0; }
+            let _ = self.parts[0].be.sync();
+            let lent = std::mem::take(&mut self.lent);
+            let lent_bytes: usize = lent.iter().map(|x| x.2.bytes()).sum();
+            let mut left = self.parts[0].budget.saturating_sub(self.parts[0].bytes + lent_bytes);
+            let mut more = vec![];
+            for &x in fill {
+                if x.1 > left { break; }
+                if self.ex.contains_key(&x.0) || lent.iter().any(|l| l.1 == x.0) { continue; }
+                left -= x.1;
+                more.push(x);
+            }
+            // SAFETY: the caller keeps the file mapped (above).
+            let slice = |k: usize, n: usize| unsafe { std::slice::from_raw_parts(k as *const u8, n) };
+            let ms: Vec<&[u8]> = lent.iter().map(|x| slice(x.1, x.2.bytes())).chain(more.iter().map(|x| slice(x.0, x.1))).collect();
+            let homes = self.arena_srcs(&self.parts[0], &ms);
+            let copy = |p: &Part, m: &[u8], home: Option<u64>, to: &Buf| match home {
+                Some(h) => p.be.dtod(&Buf::new(h, m.len(), ()), 0, to, 0, m.len()).is_ok(),
+                None => p.be.htod(m, to, 0).is_ok(),
+            };
+            let mut done = 0;
+            for (x, (m, home)) in lent.into_iter().zip(ms.iter().zip(homes.iter())) {
+                let (i, k, t, now, uses) = x;
+                if !copy(&self.parts[0], m, *home, t.buf()) { continue; }
+                let p = &mut self.parts[0];
+                p.ts[(i & (1 << SHIFT) - 1) as usize] = t;
+                p.bytes += m.len();
+                self.ex.insert(k, self.exs.len());
+                self.exs.push((i, k, now, uses));
+                done += m.len();
+            }
+            let mut spare = spare;
+            let n_lent = ms.len() - more.len();
+            for (x, (m, home)) in more.iter().zip(ms[n_lent..].iter().zip(&homes[n_lent..])) {
+                let p = &self.parts[0];
+                let b = match spare.iter().position(|b| b.len() == m.len()) {
+                    Some(j) => spare.swap_remove(j),
+                    None => match p.be.alloc(m.len()) { Ok(b) => b, Err(_) => break },
+                };
+                if !copy(p, m, *home, &b) { break; }
+                let p = &mut self.parts[0];
+                p.ts.push(GpuTensor::new(x.2, x.3, x.4, b).with_scale(x.5));
+                p.bytes += m.len();
+                self.ex.insert(x.0, self.exs.len());
+                self.exs.push((p.ts.len() as u32 - 1, x.0, self.now, 0.0));
+                done += m.len();
+            }
+            drop(spare);
+            let _ = self.parts[0].be.sync();
+            done
+        }
+        /// The bytes this process may still take on the first GPU: what was free when it opened, less what it uses now
+        /// and the part of the heap the driver does not keep resident (measured as the fixed part of the Vulkan reserve,
+        /// `reserve_vulkan_for`). Where the driver does not count the usage, its free bytes less that part.
+        pub fn room_left(&self) -> usize {
+            const UNHANDED: usize = 650 << 20;
+            let Some(p) = self.parts.first() else { return 0 };
+            match p.be.mem_used() {
+                Some(u) => self.free0.saturating_sub(u + UNHANDED),
+                None => p.be.mem_info().map_or(0, |m| m.0.saturating_sub(UNHANDED)),
+            }
+        }
+        /// Drop the lent slots without copying them back (their model goes away).
+        pub fn forget_lent(&mut self) { self.lent.clear(); self.lending = false; }
+        /// The device addresses of the arena homes of expert matrices `ms` on the first GPU (`arena_srcs`).
+        pub fn arena_addrs(&self, ms: &[&[u8]]) -> Vec<Option<u64>> {
+            match self.parts.first() { Some(p) => self.arena_srcs(p, ms), None => vec![None; ms.len()] }
+        }
         /// Free the least recently used expert slots of GPU `d` until `bytes` are freed or none is left, for state
         /// that is allocated after the cache filled. The budget falls by the same amount, so the cache does not take
         /// the room back. Returns the bytes freed.
@@ -1169,8 +1284,8 @@ pub(crate) mod dev {
             // The GPU with the most free budget used to win per expert, which spread every layer over both cards.
             let pref = group.and_then(|(base, len)| self.affinity(base, len));
             let room = |p: &Part| (p.bytes + data.len() <= p.budget).then(|| p.budget - p.bytes);
-            let pick = pref.filter(|&d| room(&self.parts[d]).is_some())
-                .or_else(|| (0..self.parts.len()).filter_map(|d| room(&self.parts[d]).map(|r| (r, d))).max().map(|(_, d)| d));
+            let pick = pref.filter(|&d| room(&self.parts[d]).is_some()).filter(|_| !self.lending)
+                .or_else(|| (0..self.parts.len()).filter_map(|d| room(&self.parts[d]).map(|r| (r, d))).max().map(|(_, d)| d)).filter(|_| !self.lending);
             if !replay && let Some(d) = pick {
                 let i = self.upload_on(d, data, ty, rows, cols, scale)?;
                 self.parts[d].fills += 1;
@@ -1706,13 +1821,20 @@ pub(crate) mod dev {
         /// a run when split).
         /// None when a matrix is on another GPU or scaled, the shapes differ, or a launch fails.
         pub fn relu2_chunk(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
-            self.relu2_core(ups, downs, pairs, Rows::Host(x), k, lim, None)
+            self.relu2_core(ups, downs, pairs, Rows::Host(x), k, lim, None, None)
         }
         /// `relu2_chunk` on device rows: the activations are `nt` rows at `x` on the first GPU, the sums go to `out`
         /// (`nt` rows of the latent width), queued without a readback.
         #[allow(clippy::too_many_arguments)]
         pub fn relu2_chunk_dev(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize, lim: f32, out: &Buf) -> Option<()> {
-            self.relu2_core(ups, downs, pairs, Rows::Dev { addr: x, nt }, k, lim, Some(out)).map(|_| ())
+            self.relu2_core(ups, downs, pairs, Rows::Dev { addr: x, nt }, k, lim, Some(out), None).map(|_| ())
+        }
+        /// `relu2_chunk_dev` with each expert's (up, down) weights at the device addresses `at` on the first GPU (its VRAM
+        /// slot or a prompt's staging), the matrices `ups` and `downs` giving only their shapes: nothing is staged here.
+        #[allow(clippy::too_many_arguments)]
+        pub fn relu2_chunk_at(&self, ups: &[Mat], downs: &[Mat], at: &[(u64, u64)], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize, lim: f32, out: &Buf) -> Option<()> {
+            if at.len() != ups.len() { return None; }
+            self.relu2_core(ups, downs, pairs, Rows::Dev { addr: x, nt }, k, lim, Some(out), Some(at)).map(|_| ())
         }
         /// The arena addresses (`Arena`) of the staged matrices `ms` (distinct), None for one that goes through the
         /// staging ring. A matrix not there yet gets a home while the cap and free RAM allow (a new block is taken
@@ -1771,13 +1893,16 @@ pub(crate) mod dev {
         /// `relu2_chunk` with the activations on the host or at a device address (`Rows`), the sums read back or left
         /// in `out`.
         #[allow(clippy::too_many_arguments)]
-        fn relu2_core(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: Rows, k: usize, lim: f32, out: Option<&Buf>) -> Option<Vec<f32>> {
+        fn relu2_core(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: Rows, k: usize, lim: f32, out: Option<&Buf>, at: Option<&[(u64, u64)]>) -> Option<Vec<f32>> {
             use crate::backend::GEMM_BM;
             const MAX_PAIRS: usize = 8192;
             let t0 = std::time::Instant::now();
             let ne = ups.len();
             if ne == 0 || downs.len() != ne || pairs.len() != ne { return None; }
-            let d = batch_card(self.deepseek, ups.iter().chain(downs).map(|m| if m.scale == 1.0 { m.gpu } else { None }))?;
+            let d = match at {
+                Some(_) => if ups.iter().chain(downs).all(|m| m.scale == 1.0) { 0 } else { return None },
+                None => batch_card(self.deepseek, ups.iter().chain(downs).map(|m| if m.scale == 1.0 { m.gpu } else { None }))?,
+            };
             // Device rows live on the first GPU.
             if matches!(x, Rows::Dev { .. }) && d != 0 { return None; }
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
@@ -1789,7 +1914,7 @@ pub(crate) mod dev {
             // Items: an expert's pairs in runs of at most MAX_PAIRS (an expert used by more tokens is split, its weights
             // named by each run).
             let its: Vec<(usize, &[(usize, usize, f32)])> = (0..ne).flat_map(|i| pairs[i].chunks(MAX_PAIRS).map(move |c| (i, c))).collect();
-            let staged = |i: usize| sides.iter().map(|s| { let m = &s[its[i].0]; if m.gpu == Some(STAGED) { m.data.len().next_multiple_of(256) } else { 0 } }).sum::<usize>();
+            let staged = |i: usize| if at.is_some() { 0 } else { sides.iter().map(|s| { let m = &s[its[i].0]; if m.gpu == Some(STAGED) { m.data.len().next_multiple_of(256) } else { 0 } }).sum::<usize>() };
             if (0..its.len()).any(|i| staged(i) > SLOT) { return None; }
             let mut order: Vec<usize> = (0..its.len()).collect();
             order.sort_by_key(|&i| staged(i) > 0);
@@ -1828,6 +1953,7 @@ pub(crate) mod dev {
                 let mut off = 0;
                 for &i in &order[a..b] {
                     for (side, m) in sides.iter().map(|s| &s[its[i].0]).enumerate() {
+                        if let Some(at) = at { at_of[2 * i + side] = if side == 0 { at[its[i].0].0 } else { at[its[i].0].1 }; continue; }
                         if m.gpu != Some(STAGED) { at_of[2 * i + side] = self.tensor(m.gpu?).ptr; continue; }
                         let at = (group[u]? % 3) * SLOT + off;
                         at_of[2 * i + side] = slots.as_ref()?.addr() + at as u64;

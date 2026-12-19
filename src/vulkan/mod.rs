@@ -1644,6 +1644,15 @@ impl Backend for Vk {
         Ok((free, total))
     }
 
+    /// `VK_EXT_memory_budget`'s usage of the device-local heaps (not on an iGPU).
+    fn mem_used(&self) -> Option<usize> {
+        if !self.0.budget || self.0.igpu { return None; }
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
+        let _ = p;
+        Some(device_local_heaps(&self.0.mem).iter().map(|&h| b.heap_usage[h] as usize).sum())
+    }
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
 
     fn batch_overlaps(&self) -> bool { true }
@@ -1692,6 +1701,58 @@ impl Backend for Vk {
         let mut st = self.0.st();
         if st.rec.is_some() || st.batch || st.beside { return Ok(()); }
         self.0.submit(&mut st, None, false)
+    }
+    /// With a transfer queue the copies go there, a `vkCmdCopyBuffer` with all regions of one pair of buffers, after
+    /// the compute submit `side_waits` named; else `dtod`s in order.
+    fn dtod_side_many(&self, copies: &[(u64, u64, usize)]) -> anyhow::Result<()> {
+        if self.0.tq.is_none() {
+            for &(s, d, n) in copies { self.dtod(&Buf::new(s, n, ()), 0, &Buf::new(d, n, ()), 0, n)?; }
+            return Ok(());
+        }
+        let mut st = self.0.st();
+        ensure!(!st.beside, "dtod_side_many inside beside");
+        let mut runs: Vec<((vk::Buffer, vk::Buffer), Vec<vk::BufferCopy>)> = vec![];
+        let mut bytes = 0;
+        for &(s, d, n) in copies {
+            let (sb, so) = st.find(s, n)?;
+            let (db, d_o) = st.find(d, n)?;
+            let r = vk::BufferCopy::default().src_offset(so).dst_offset(d_o).size(n as u64);
+            match runs.last_mut() { Some(x) if x.0 == (sb, db) => x.1.push(r), _ => runs.push(((sb, db), vec![r])) }
+            bytes += n;
+        }
+        let cb = self.0.topen(&mut st)?;
+        for ((sb, db), rs) in &runs { unsafe { self.0.dev.cmd_copy_buffer(cb, *sb, *db, rs) }; }
+        crate::backend::SIDE_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+    /// The compute work queued so far is submitted; the mark is the value it signals on `csem`.
+    fn main_mark(&self) -> anyhow::Result<usize> {
+        let mut st = self.0.st();
+        ensure!(st.rec.is_none() && !st.batch && !st.beside, "main_mark inside a graph, batch or beside");
+        let _ = self.0.cb(&mut st)?;
+        self.0.submit(&mut st, None, false)?;
+        Ok(st.cval as usize)
+    }
+    /// The next compute submit waits for the transfer queue to reach mark `m` (`side_mark`).
+    fn main_waits(&self, m: usize) -> anyhow::Result<()> {
+        if self.0.tq.is_none() { return Ok(()); }
+        let mut st = self.0.st();
+        st.twait = st.twait.max(m as u64);
+        Ok(())
+    }
+    /// The next transfer submit starts after compute submit `m` (`main_mark`).
+    fn side_waits(&self, m: usize) -> anyhow::Result<()> {
+        if self.0.tq.is_none() { return Ok(()); }
+        let mut st = self.0.st();
+        st.bwait = m as u64;
+        Ok(())
+    }
+    /// The open transfer command buffer is submitted; the mark is the value it signals on `tsem`.
+    fn side_mark(&self) -> anyhow::Result<usize> {
+        if self.0.tq.is_none() { return Ok(0); }
+        let mut st = self.0.st();
+        self.0.tsubmit(&mut st)?;
+        Ok(st.tval as usize)
     }
     /// The open command buffer ends with a barrier to host reads and is submitted; the mark is the value it signals
     /// on `csem`, which `wait_mark` waits for without recycling anything (the next full wait does that).
