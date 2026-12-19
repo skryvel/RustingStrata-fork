@@ -305,6 +305,11 @@ pub trait Backend: Send {
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Submit the ops queued so far, their writes made visible to the host, and return a mark of that point:
+    /// `wait_mark` waits for those ops only, not for ops queued after the mark. The default waits here.
+    fn submit_mark(&self) -> anyhow::Result<u64> { self.sync()?; Ok(0) }
+    /// Wait until the ops before `submit_mark`'s mark `m` have run.
+    fn wait_mark(&self, _m: u64) -> anyhow::Result<()> { Ok(()) }
     /// Whether `beside` really overlaps its copies with its other ops (else it queues them in order).
     fn beside_overlaps(&self) -> bool { false }
     /// Whether a block that splits the queues is running (`beside`, `batch`, a backend's own copy block): work outside

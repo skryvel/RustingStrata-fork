@@ -1693,6 +1693,20 @@ impl Backend for Vk {
         if st.rec.is_some() || st.batch || st.beside { return Ok(()); }
         self.0.submit(&mut st, None, false)
     }
+    /// The open command buffer ends with a barrier to host reads and is submitted; the mark is the value it signals
+    /// on `csem`, which `wait_mark` waits for without recycling anything (the next full wait does that).
+    fn submit_mark(&self) -> anyhow::Result<u64> {
+        let mut st = self.0.st();
+        ensure!(st.rec.is_none() && !st.batch && !st.beside, "submit_mark inside a graph, batch or beside");
+        let cb = self.0.cb(&mut st)?;
+        self.0.barrier(cb, true);
+        self.0.submit(&mut st, None, false)?;
+        Ok(st.cval)
+    }
+    fn wait_mark(&self, m: u64) -> anyhow::Result<()> {
+        unsafe { self.0.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.0.csem]).values(&[m]), u64::MAX) }?;
+        Ok(())
+    }
     fn beside_join(&self) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return Ok(()); }
         let mut st = self.0.st();

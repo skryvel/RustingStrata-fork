@@ -18,7 +18,8 @@ pub(super) struct DevHc(pub(super) Buf);
 pub(super) struct DevKv { pub kc: Buf, pub vc: Buf, pub ic: Buf, pub nw: Buf, pub nb: Buf, pub qw: Buf, pub qb: Buf }
 
 /// `route`: the router's stream read weights and norm; `rnorm`: the norm of the routed sums (MoE layers).
-pub(super) struct DevFfn { pub norm: Buf, pub hc: DevHc, pub route: Option<(Buf, Buf)>, pub rnorm: Option<Buf> }
+/// `bias`: the router's selection bias (MoE layers).
+pub(super) struct DevFfn { pub norm: Buf, pub hc: DevHc, pub route: Option<(Buf, Buf)>, pub rnorm: Option<Buf>, pub bias: Option<Buf> }
 
 pub(super) struct DevLayer { pub attn_norm: Buf, pub attn_hc: DevHc, pub ffn: Option<DevFfn>, pub kv: Option<DevKv> }
 
@@ -181,13 +182,19 @@ impl NemoDev {
 /// block input `cur`, the router input `routed`, the block output `upd` and the shared expert's rows `shared` ([token][n]
 /// each); the router logits [token][ne]; the latent `lat` and the routed sums `sums` ([token][nl]); the attention's
 /// projections `att` (`per_att` floats a token: q, k, v, indexer key, indexer query, indexer weights, each a block of rows).
-pub(super) struct ChunkDev { pub cap: usize, pub xs: Buf, pub cur: Buf, pub routed: Buf, pub upd: Buf, pub shared: Buf, pub logits: Buf, pub lat: Buf, pub sums: Buf, pub att: Buf }
+/// `ids`: the router's choice, `k` expert ids then `k` weights a token (`cap * k` words each); `host`: the same in
+/// host-mapped memory (buffer, pointer), where the host reads the choice without waiting for later work. None where
+/// the backend has no such memory.
+pub(super) struct ChunkDev { pub cap: usize, pub xs: Buf, pub cur: Buf, pub routed: Buf, pub upd: Buf, pub shared: Buf, pub logits: Buf, pub lat: Buf, pub sums: Buf, pub att: Buf,
+                             pub ids: Buf, pub host: Option<(Buf, usize)> }
 
 impl ChunkDev {
-    pub fn new(d: &Dev, n: usize, ne: usize, nl: usize, per_att: usize, cap: usize) -> Option<Self> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(d: &Dev, n: usize, ne: usize, nl: usize, k: usize, per_att: usize, cap: usize) -> Option<Self> {
+        let host = be(d).alloc_host_mapped(8 * k * cap).ok().flatten().map(|(b, p)| (b, p as usize));
         Some(ChunkDev { cap, xs: zeros(d, 3 * n * cap)?, cur: zeros(d, n * cap)?, routed: zeros(d, n * cap)?, upd: zeros(d, n * cap)?,
                         shared: zeros(d, n * cap)?, logits: zeros(d, ne * cap)?, lat: zeros(d, nl * cap)?, sums: zeros(d, nl * cap)?,
-                        att: zeros(d, per_att * cap)? })
+                        att: zeros(d, per_att * cap)?, ids: zeros(d, 2 * k * cap)?, host })
     }
 
     /// The streams of token `t`.

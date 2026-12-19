@@ -2083,7 +2083,7 @@ pub(crate) mod dev {
         /// logits, latent and shared down rows out to `lg`, `la` and `sh`, without a readback. The up rows of the shared
         /// expert live in `nemo_scratch`. None unless the four matrices are in VRAM on the first GPU.
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_moe_chunk_in_dev(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: u64, xc: u64, nt: usize, lim: f32, lg: u64, la: u64, sh: u64) -> Option<()> {
+        pub fn nemo_moe_chunk_in_dev(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: u64, xc: u64, nt: usize, lim: f32, lg: Option<u64>, la: u64, sh: u64) -> Option<()> {
             let p = self.parts.first()?;
             let all = [*gate, *lat, *up_sh, *down_sh];
             if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
@@ -2093,7 +2093,7 @@ pub(crate) mod dev {
             if sc.as_ref().is_none_or(|b| b.len() < 4 * nt * nu) { *sc = None; *sc = Some(p.be.alloc(4 * nt * nu).ok()?); }
             let act = sc.as_ref()?.addr();
             let (owned, ts) = self.tensors(p, &[&all[..]])?;
-            p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, ne, 0).ok()?;
+            if let Some(lg) = lg { p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, ne, 0).ok()?; }
             p.be.gemm_dense(&ts[1], nt, xr, lat.cols, la, nl, 0).ok()?;
             p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, act, nu, 0).ok()?;
             p.be.relu_sqr(act, nt * nu, lim).ok()?;
@@ -2101,6 +2101,19 @@ pub(crate) mod dev {
             // All four matrices are resident: `owned` holds no staged copy the launches would read.
             drop(owned);
             Some(())
+        }
+        /// NemoChonk's router on a prompt chunk, queued: the logits of `gate` on the routed rows `xr` into `lg`, then per
+        /// token the `k` experts with the best sigmoid score plus `bias` (ties to the lower index), weighted by their
+        /// plain scores normalized over the chosen ones times `scale` (`Backend::ink_route`), into `ids` and `wts`
+        /// (rows of `k`). None unless `gate` is in VRAM on the first GPU or the backend lacks the kernel.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_route_chunk_dev(&self, gate: &Mat, bias: u64, xr: u64, nt: usize, k: usize, scale: f32, lg: u64, ids: u64, wts: u64) -> Option<()> {
+            let p = self.parts.first()?;
+            if nt <= 4 || self.part_of(gate) != Some(0) || gate.gpu == Some(STAGED) { return None; }
+            let (owned, ts) = self.tensors(p, &[&[*gate][..]])?;
+            p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, gate.rows, 0).ok()?;
+            drop(owned);
+            p.be.ink_route(lg, bias, ids, wts, 0, 0, 0, gate.rows, k, scale, nt).ok()
         }
         /// NemoChonk's dense FFN on `nt` device rows, queued: `up`, the clamped squared ReLU (`lim`), `down`, from `x` into
         /// `y`. The up rows live in `nemo_scratch`. None unless both matrices are in VRAM on the first GPU.

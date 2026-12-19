@@ -222,9 +222,13 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 How it runs on the GPU:
 
 - A prompt chunk (48 tokens or more, 4096 by default) runs on the GPU with its three streams and activations kept on
-  the device between stages; per layer the router logits and the attention's key, value and indexer projections come
-  back, for the expert choice and the attention's cache rows on the host, and the latent of a MoE layer whose rarely used experts run on
-  the CPU. A recurrent layer is one device chain: the six projections, the conv, the delta-net scan over the chunk and the output
+  the device between stages; per layer the attention's key, value and indexer projections come back for the
+  attention's cache rows on the host, and the latent of a MoE layer whose rarely used experts run on the CPU. The
+  router of a MoE layer reads the streams before the layer's mixer, so it runs first: its logits and the choice of
+  experts (sigmoid score plus bias, ties to the lower index, weights normalized over the chosen ones, as on the host)
+  stay on the GPU, and only the chosen ids and weights come back, through host-mapped memory while the mixer runs; the
+  host groups the tokens by expert for the expert call. Where the device has no host-mapped memory, the logits come
+  back after the mixer and the host chooses. A recurrent layer is one device chain: the six projections, the conv, the delta-net scan over the chunk and the output
   projection, with the state staying on the GPU. The attention of a chunk runs on the GPU: while the context is within
   the indexer's `top_k` (2048 keys) as plain causal attention over all keys; beyond it the indexer scores, the top keys
   and the attention over them all come from the GPU, and the queries and the attention output stay on the card for
@@ -236,7 +240,7 @@ How it runs on the GPU:
   layer). Past `top_k` the
   K/V (f16, as the CPU path rounds them) and the indexer rows (f32) stay on the card between chunks: 12 KB a context
   token over the 8 attention layers (0.75 GB at 64K tokens, 3 GB at 256K), up to a quarter more while a buffer holds
-  the room it grows into. The router, the latent projection and the shared expert go in one round trip. The routed
+  the room it grows into. The latent projection and the shared expert follow the expert choice on the card. The routed
   experts of a chunk run in one call, the ones not in VRAM streamed through three 64 MB slots. With a transfer-only
   queue family (on RADV `RADV_EXPERIMENTAL=transfer_queue`) a slot fills while the GPU computes on the others; without
   one the copies and the GEMMs take turns. The staged experts that get at most `STRATA_NEMO_CPUMIN` tokens in the

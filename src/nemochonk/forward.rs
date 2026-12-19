@@ -579,7 +579,8 @@ impl<'a> NemoModel<'a> {
                 Some((norm, h, f)) => {
                     let route = match f { Ffn::Moe { read_route, pre_norm, .. } => Some((nd::upload(d, read_route)?, nd::upload(d, pre_norm)?)), _ => None };
                     let rnorm = match f { Ffn::Moe { routed_norm, .. } => Some(nd::upload(d, routed_norm)?), _ => None };
-                    Some(DevFfn { norm: nd::upload(d, norm)?, hc: nd::hc_buf(d, &h.read, &h.write, &h.mix)?, route, rnorm })
+                    let bias = match f { Ffn::Moe { bias, .. } => Some(nd::upload(d, bias)?), _ => None };
+                    Some(DevFfn { norm: nd::upload(d, norm)?, hc: nd::hc_buf(d, &h.read, &h.write, &h.mix)?, route, rnorm, bias })
                 }
                 None => None,
             };
@@ -858,7 +859,7 @@ impl<'a> NemoModel<'a> {
         if self.cdev.as_ref().is_none_or(|c| c.cap < nt) {
             self.cdev = None;
             let cfg = &self.cfg;
-            self.cdev = Some(ChunkDev::new(&lock(), n, cfg.n_expert, cfg.latent, att_widths(cfg).iter().sum(), nt)?);
+            self.cdev = Some(ChunkDev::new(&lock(), n, cfg.n_expert, cfg.latent, cfg.n_used, att_widths(cfg).iter().sum(), nt)?);
         }
         self.kv_to_host();
         self.rec_to_device();
@@ -878,11 +879,15 @@ impl<'a> NemoModel<'a> {
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
         for il in 0..cfg.n_layer {
             let t1 = std::time::Instant::now();
-            {
+            // The router reads the streams before the mixer: its choice is queued first and comes back while the
+            // mixer runs (`route_chunk_dev`).
+            let mark = {
                 let d = lock();
                 nd.chunk_route_in(&d, &c, il, nt, cfg.eps).expect("nemochonk: chunk router input");
+                let mark = self.route_chunk_dev(il, &d, &nd, &c, nt);
                 nd.chunk_mixer_in(&d, &c, il, nt, cfg.eps).expect("nemochonk: chunk block input");
-            }
+                mark
+            };
             let mut tm = std::time::Instant::now();
             attc(7, &mut tm, true);
             let on_card = match &self.layers[il].mixer {
@@ -918,7 +923,7 @@ impl<'a> NemoModel<'a> {
             if let Some((_, _, ffn)) = &self.layers[il].ffn {
                 nd.chunk_ffn_in(&lock(), &c, il, nt, cfg.eps).expect("nemochonk: chunk FFN input");
                 let on_card = match ffn {
-                    Ffn::Moe { .. } => self.moe_chunk_dev(il, &nd, &c, nt),
+                    Ffn::Moe { .. } => self.moe_chunk_dev(il, &nd, &c, nt, mark),
                     Ffn::Dense { up, down } => lock().nemo_dense_chunk_dev(up, down, c.cur.addr(), c.upd.addr(), nt, RELU_CLAMP).is_some(),
                 };
                 if on_card {
@@ -1054,24 +1059,43 @@ impl<'a> NemoModel<'a> {
     }
 
     /// MoE layer `il` of an on-card chunk: its block input in `c.cur` and router input in `c.routed`, its output into
-    /// `c.upd`. The router logits come back for the expert choice on the host; the experts read the latent on the card
+    /// `c.upd`. The expert choice comes from the card when `mark` names it (`route_chunk_dev`), else the router logits
+    /// come back for the choice on the host; the experts read the latent on the card
     /// and leave their sums there. False (nothing queued) when the layer's input matrices are not in VRAM; experts the
     /// GPU refuses run on the host path from the latent read back.
-    fn moe_chunk_dev(&self, il: usize, nd: &super::dev::NemoDev, c: &super::dev::ChunkDev, nt: usize) -> bool {
+    fn moe_chunk_dev(&self, il: usize, nd: &super::dev::NemoDev, c: &super::dev::ChunkDev, nt: usize, mark: Option<u64>) -> bool {
         use crate::deepseek::mat::dev::{self, STAGED};
         let Some((_, _, Ffn::Moe { gate_inp, lat_down, lat_up, up_exps, down_exps, up_sh, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
         let cfg = &self.cfg;
-        let (n, ne, nl) = (cfg.n_embd, cfg.n_expert, cfg.latent);
+        let (n, ne, nl, k) = (cfg.n_embd, cfg.n_expert, cfg.latent, cfg.n_used);
         let lock = || dev::get().unwrap().lock().unwrap();
         let t_m = std::time::Instant::now();
-        let logits = {
+        let (sels, by_e) = if let (Some(m), Some((_, hp))) = (mark, &c.host) {
+            // The choice the card made before the mixer: the mixer is submitted, then only the router's part is waited for.
             let d = lock();
-            if d.nemo_moe_chunk_in_dev(gate_inp, lat_down, up_sh, down_sh, c.routed.addr(), c.cur.addr(), nt, RELU_CLAMP, c.logits.addr(), c.lat.addr(), c.shared.addr()).is_none() { return false; }
-            crate::deepseek::mat::TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            d.parts[0].be.get::<f32>(&c.logits, 0, nt * ne).expect("nemochonk: chunk router logits")
+            let be = &d.parts[0].be;
+            be.kick().expect("nemochonk: chunk submit");
+            be.wait_mark(m).expect("nemochonk: chunk router choice");
+            if d.nemo_moe_chunk_in_dev(gate_inp, lat_down, up_sh, down_sh, c.routed.addr(), c.cur.addr(), nt, RELU_CLAMP, None, c.lat.addr(), c.shared.addr()).is_none() { return false; }
+            be.kick().expect("nemochonk: chunk submit");
+            // SAFETY: `host` holds `2 k cap` words that the card wrote before the mark and nothing writes until the
+            // next layer's router, which is queued after this layer's work.
+            let (ids, wts) = unsafe { (std::slice::from_raw_parts(*hp as *const i32, nt * k), std::slice::from_raw_parts((*hp as *const f32).add(k * c.cap), nt * k)) };
+            let sels: Vec<Vec<(usize, f32)>> = ids.chunks_exact(k).zip(wts.chunks_exact(k)).map(|(i, w)| i.iter().map(|&e| e as usize).zip(w.iter().copied()).collect()).collect();
+            drop(d);
+            if std::env::var_os("STRATA_NEMO_CHECK").is_some() { self.check_route(il, c, nt, &sels); }
+            let by_e = Self::by_expert(&sels);
+            (sels, by_e)
+        } else {
+            let logits = {
+                let d = lock();
+                if d.nemo_moe_chunk_in_dev(gate_inp, lat_down, up_sh, down_sh, c.routed.addr(), c.cur.addr(), nt, RELU_CLAMP, Some(c.logits.addr()), c.lat.addr(), c.shared.addr()).is_none() { return false; }
+                crate::deepseek::mat::TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                d.parts[0].be.get::<f32>(&c.logits, 0, nt * ne).expect("nemochonk: chunk router logits")
+            };
+            self.select(il, &logits)
         };
         M_PROJ_NS.fetch_add(t_m.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        let (sels, by_e) = self.select(il, &logits);
         let exs: Vec<(Mat, Mat, Vec<(usize, usize, f32)>)> = by_e.iter().map(|(&e, uses)| {
             let (up, down) = (up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false));
             let both = up.gpu.is_some_and(|g| g != STAGED) && down.gpu.is_some_and(|g| g != STAGED);
@@ -1857,12 +1881,56 @@ impl<'a> NemoModel<'a> {
             let ids: Vec<f32> = sels.iter().flat_map(|s| s.iter().map(|x| f32::from_bits(x.0 as u32))).collect();
             self.tr("ffn_moe_topk", il as i32, &ids);
         }
+        let by_e = Self::by_expert(&sels);
+        ROUTE_NS.fetch_add(t_route.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        (sels, by_e)
+    }
+
+    /// Per expert its (token, slot) uses, in token order.
+    fn by_expert(sels: &[Vec<(usize, f32)>]) -> std::collections::BTreeMap<usize, Vec<(usize, usize)>> {
         let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
         for (t, sel) in sels.iter().enumerate() {
             for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
         }
-        ROUTE_NS.fetch_add(t_route.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        (sels, by_e)
+        by_e
+    }
+
+    /// The router of MoE layer `il` for a prompt chunk on the card, queued before the mixer (its input, `c.routed`, is
+    /// ready then): the choice (`select`'s) goes to `c.ids` and on to `c.host`, submitted with a mark the FFN waits for
+    /// (`moe_chunk_dev`). None (the FFN reads the logits back and the host chooses) on a layer without experts, without
+    /// host-mapped memory, or when the router is not in VRAM.
+    fn route_chunk_dev(&self, il: usize, d: &crate::deepseek::mat::dev::Dev, nd: &super::dev::NemoDev, c: &super::dev::ChunkDev, nt: usize) -> Option<u64> {
+        let Some((_, _, Ffn::Moe { gate_inp, .. })) = &self.layers[il].ffn else { return None };
+        let cfg = &self.cfg;
+        if !cfg.weights_norm || self.dumping() { return None; }
+        let (host, _) = c.host.as_ref()?;
+        let bias = nd.layers[il].ffn.as_ref()?.bias.as_ref()?;
+        let k = cfg.n_used;
+        let (ids, wts) = (c.ids.addr(), c.ids.addr() + 4 * (k * c.cap) as u64);
+        d.nemo_route_chunk_dev(gate_inp, bias.addr(), c.routed.addr(), nt, k, cfg.weights_scale, c.logits.addr(), ids, wts)?;
+        let be = &d.parts[0].be;
+        be.dtod(&c.ids, 0, host, 0, 4 * nt * k).ok()?;
+        be.dtod(&c.ids, 4 * k * c.cap, host, 4 * k * c.cap, 4 * nt * k).ok()?;
+        be.submit_mark().ok()
+    }
+
+    /// `STRATA_NEMO_CHECK`: the card's choice for layer `il` against the host's (`select`) on the same logits.
+    fn check_route(&self, il: usize, c: &super::dev::ChunkDev, nt: usize, sels: &[Vec<(usize, f32)>]) {
+        let logits = {
+            let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+            d.parts[0].be.get::<f32>(&c.logits, 0, nt * self.cfg.n_expert).expect("nemochonk: chunk router logits")
+        };
+        let (want, _) = self.select(il, &logits);
+        let (mut ids, mut sets, mut werr) = (0usize, 0usize, 0f32);
+        for (a, b) in sels.iter().zip(&want) {
+            if a.iter().map(|x| x.0).ne(b.iter().map(|x| x.0)) { ids += 1; }
+            let (mut sa, mut sb): (Vec<usize>, Vec<usize>) = (a.iter().map(|x| x.0).collect(), b.iter().map(|x| x.0).collect());
+            sa.sort_unstable();
+            sb.sort_unstable();
+            if sa != sb { sets += 1; }
+            if sa == sb { for (x, y) in a.iter().zip(b) { if x.0 == y.0 { werr = werr.max((x.1 - y.1).abs() / y.1.abs().max(1e-30)); } } }
+        }
+        eprintln!("CHECK route layer {il}: {nt} tokens, {ids} differ in order or ids, {sets} in the chosen set; max rel weight err {werr:.2e}");
     }
 
     /// The latent sums of a MoE layer: normed, projected back up, and the shared expert's rows added.
