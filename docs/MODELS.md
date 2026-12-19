@@ -279,10 +279,14 @@ How it runs on the GPU:
   recurrent projections, the shared expert and the latent projection; the 8-bit float expert GEMM 52 KB. On a device
   with 32 KB the routed experts run on the CPU (tested); the other stages were not tried there.
 - Vulkan keeps a reserve free beyond the weight budget (and `--vram-margin`) for this path's buffers: 1.25 GiB, 272 KiB
-  per token of the prompt chunk and 13 KiB per token of `--ctx` (without `--ctx`, of at most 65536 tokens), about
-  3.1 GiB at the default chunk and 65536 tokens, 4.2 GiB with `STRATA_NEMO_CHUNK=8192`. Without `--vram-margin` the
-  budget is the smaller of this and 80% of the free VRAM, which on a 16 GB card is the 80% at the default chunk.
-  CUDA and HIP keep none.
+  per token of the prompt chunk up to 8192, and 13 KiB per token of `--ctx` (without `--ctx`, of at most 65536 tokens),
+  about 3.1 GiB at the default chunk and 65536 tokens, 4.2 GiB with `STRATA_NEMO_CHUNK=8192` or more. A chunk of more
+  than 8192 tokens takes the room for its buffers from the expert cache the prompt borrows, as Basalt's prompt path
+  does: the lent slots that the staging does not take are freed for it. The room left counts the VRAM in use when the
+  GPU opened, and the K/V rows a follow-up turn already holds, only once. Where the buffers and two layers' staging do
+  not fit, or without the borrowed cache (no `--arena`), the chunks are halved down to 8192 tokens. Without
+  `--vram-margin` the budget is the smaller of the free VRAM less this reserve and 80% of the free VRAM, which on a
+  16 GB card is the 80% at the default chunk. CUDA and HIP keep none.
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no
   round trip. Each MoE layer reads its router and block input back once, the experts in VRAM run as one grouped call,
   and the others on the CPU at the same time. This path holds for contexts up to 2048 tokens (the indexer's `top_k`);

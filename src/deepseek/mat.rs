@@ -42,6 +42,13 @@ pub(crate) mod dev {
     const SHIFT: u32 = 24;
     /// Holes in a `Part`'s `ts`. A `BTreeSet` so the lowest hole and the tail run are both cheap.
     type FreeTs = std::collections::BTreeSet<usize>;
+    /// The bytes `Dev::rows_room` allocates for `n` rows of `per` bytes: room for a quarter more (at least 4096).
+    fn rows_bytes(n: usize, per: usize) -> usize { per * (n + n / 4).max(4096) }
+    /// The VRAM a rows buffer of `held` bytes takes on for `n` rows of `per` bytes (`Dev::rows_room`): nothing where
+    /// they fit, else the new buffer less the old one it replaces, which goes before the new one is allocated.
+    fn rows_grown(held: usize, n: usize, per: usize) -> usize {
+        if held >= n * per { 0 } else { rows_bytes(n, per).saturating_sub(held) }
+    }
     pub fn gpu_of(id: u32) -> usize { (id >> SHIFT) as usize }
     pub(crate) struct Part {
         pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, y: Buf, stage: Buf, bytes: usize,
@@ -128,8 +135,9 @@ pub(crate) mod dev {
         /// by `restore`. While some are lent, a miss takes no free room.
         lent: Vec<(u32, usize, GpuTensor, u64, f32)>,
         lending: bool,
-        /// The first GPU's free bytes when it was opened: what this process may hold there (`room_left`).
+        /// The first GPU's free bytes and heap usage when it was opened (`room_left`).
         free0: usize,
+        used0: usize,
     }
     /// Streamed experts' homes in host memory the GPU copies from (`Backend::alloc_host_mapped`), so a staged expert
     /// goes to its slot by a GPU copy instead of a host memcpy into the staging ring. Blocks of up to `ARENA_BLOCK`,
@@ -666,6 +674,7 @@ pub(crate) mod dev {
         // NemoChonk's buffers are Vulkan's alone (`reserve_vulkan_for`): nothing for CUDA and HIP.
         assert_eq!(super::reserve_for(crate::nemochonk::ARCH, 65536, 4096), 0);
         assert_eq!(super::reserve_vulkan_for(crate::nemochonk::ARCH, 1 << 18, 1024), 1280 * mib + (272 << 10) * 1024 + (13 << 10) * (1 << 18));
+        assert_eq!(super::reserve_vulkan_for(crate::nemochonk::ARCH, 65536, 16384), 1280 * mib + (272 << 10) * 8192 + (13 << 10) * 65536);
         assert_eq!(super::reserve_vulkan_for("gemma4", 1 << 18, 1024), 0);
     }
     /// The public setter `Engine::own_reserve` calls reaches the same value `open` reads into `capped_budget`, and
@@ -683,6 +692,84 @@ pub(crate) mod dev {
         super::dev_set_reserve(0);
         super::dev_set_reserve_vulkan(0);
         assert_eq!(reserve_on("vulkan"), 0);
+    }
+    #[test]
+    fn prompt_room_excludes_vram_usage_already_counted_at_open() {
+        let mib = 1 << 20;
+        let free = 15300 * mib;
+        let opened_used = 500 * mib;
+        let reserve = 650 * mib;
+        assert_eq!(Dev::room_from_usage(free, opened_used, opened_used, reserve), free - reserve);
+        assert_eq!(Dev::room_from_usage(free, opened_used, opened_used + 200 * mib, reserve), free - reserve - 200 * mib);
+        assert_eq!(Dev::room_from_usage(free, opened_used, opened_used - 100 * mib, reserve), free - reserve);
+    }
+    #[test]
+    fn prompt_rows_count_only_what_the_card_caches_grow_by() {
+        let (kv, ix) = (1024, 512);
+        // A first prompt: the whole buffer with its quarter more rows, at least 4096.
+        assert_eq!(rows_grown(0, 20000, kv), 25000 * kv);
+        assert_eq!(rows_grown(0, 100, kv), 4096 * kv);
+        // A follow-up turn: the rows held are in the heap's usage; a buffer that holds the new end adds nothing, one
+        // that grows adds the new buffer less the old.
+        let held = rows_bytes(20000, kv);
+        assert_eq!(rows_grown(held, 24000, kv), 0);
+        assert_eq!(rows_grown(held, 25000, kv), 0);
+        assert_eq!(rows_grown(held, 40000, kv), (50000 - 25000) * kv);
+        let mut d = Dev::default();
+        d.kv.insert(1, (Buf::new(0x1000, held, ()), 20000));
+        assert_eq!(d.rows_growth(&[(1, kv), (2, ix)], 24000), 30000 * ix);
+        assert_eq!(d.rows_growth(&[(1, kv), (2, ix)], 40000), 25000 * kv + 50000 * ix);
+    }
+    #[test]
+    fn shed_lent_slot_is_freed_and_restored_to_the_cache() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        struct CountDrop(Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) { self.0.fetch_add(1, Ordering::Relaxed); }
+        }
+        let freed = Arc::new(AtomicUsize::new(0));
+        let copies = Arc::new(Mutex::new(std::collections::HashMap::<u64, Vec<u8>>::new()));
+        let recorded = copies.clone();
+        let be = crate::expert_cache::tests::copy_stub(move |src, dst| {
+            recorded.lock().unwrap().insert(dst, src.to_vec());
+            Ok(())
+        });
+        let empty = || Buf::new(0, 0, ());
+        let data: Vec<Vec<u8>> = (1..=3).map(|i| vec![i; 32]).collect();
+        let mut d = Dev::default();
+        let mut ts = vec![];
+        for (i, m) in data.iter().enumerate() {
+            let k = m.as_ptr() as usize;
+            let b = Buf::new(0x2000 + 0x100 * i as u64, m.len(), CountDrop(freed.clone()));
+            ts.push(GpuTensor::new(GgmlType::F32, 1, 8, b));
+            d.ex.insert(k, i);
+            d.exs.push((i as u32, k, i as u64, 1.0));
+        }
+        let bytes = data.iter().map(Vec::len).sum();
+        d.parts.push(Part { be, ts, x: empty(), y: empty(), stage: empty(), bytes, budget: bytes, room: 0,
+            device: 0, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default() });
+        let ms: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+        let lent = d.lend(&ms);
+        assert_eq!(lent.len(), data.len());
+        assert_eq!(d.parts[0].bytes, 0);
+        assert_eq!(d.shed_lent(&[lent[1].1]), data[1].len());
+        assert_eq!(freed.load(Ordering::Relaxed), 1, "the unused slot's owner must be dropped");
+        assert_eq!(d.shed_lent(&[lent[1].1]), 0, "a slot cannot be freed twice");
+        // SAFETY: data remains allocated until after restore has copied every lent matrix.
+        let restored = unsafe { d.restore(&[], vec![]) };
+        assert_eq!(restored, bytes);
+        assert_eq!(d.parts[0].bytes, bytes);
+        assert_eq!(d.parts[0].budget, bytes);
+        assert_eq!(d.parts[0].ts.len(), data.len());
+        assert_eq!(d.ex.len(), data.len());
+        assert_eq!(d.exs.len(), data.len());
+        assert!(d.lent.is_empty() && !d.lending);
+        assert_eq!(freed.load(Ordering::Relaxed), 1);
+        for m in &data {
+            let (_, addr) = d.slot_of(m).expect("every lent expert has its cache slot again");
+            assert_eq!(copies.lock().unwrap().get(&addr).unwrap(), m);
+        }
+        assert_ne!(d.slot_of(&data[1]).unwrap().1, lent[1].1, "the freed slot was reallocated");
     }
     #[test]
     fn heap_upload_keeps_host_bytes_when_the_model_exceeds_ram() {
@@ -937,6 +1024,7 @@ pub(crate) mod dev {
             }
         }
         let free: Vec<usize> = bes.iter().map(|b| b.mem_info().map_or(1, |m| m.0.max(1))).collect();
+        let used0 = bes.first().and_then(|b| b.mem_used()).unwrap_or(0);
         let total: usize = free.iter().sum();
         let mut parts = bes.into_iter().zip(&free).enumerate().map(|(i, (be, &f))| {
             // `--vram-margin` of the caller: every allocation on the device from here on, these buffers included, keeps
@@ -971,7 +1059,7 @@ pub(crate) mod dev {
                 total -= p.budget;
             }
         }
-        Some(Dev { parts, deepseek: layer_bytes.is_some(), free0: free.first().copied().unwrap_or(0), ..Default::default() })
+        Some(Dev { parts, deepseek: layer_bytes.is_some(), free0: free.first().copied().unwrap_or(0), used0, ..Default::default() })
     }
     /// One buffer for sections of these byte sizes, and the offset of each (a multiple of 16): the part's scratch,
     /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
@@ -1124,6 +1212,19 @@ pub(crate) mod dev {
             }
             out
         }
+        /// Free the VRAM of the lent slots at `addresses` (`lend`), which the prompt's staging does not use; `restore`
+        /// allocates them again. Returns the bytes freed.
+        pub fn shed_lent(&mut self, addresses: &[u64]) -> usize {
+            let mut freed = 0;
+            for (_, _, t, _, _) in &mut self.lent {
+                if addresses.contains(&t.ptr) {
+                    let old = std::mem::replace(t, GpuTensor::new(t.ty, t.rows, t.cols, Buf::new(0, 0, ())).with_scale(t.scale));
+                    freed += old.buf().len();
+                    drop(old);
+                }
+            }
+            freed
+        }
         /// Put the lent slots back (`lend`): each expert matrix is copied in again from its home in the arena (from
         /// the mapped file without one), into its own slot, with its last use and use count. Then `fill` (file address,
         /// bytes, type, rows, cols, scale of expert matrices, most wanted first) takes the budget's room that is left,
@@ -1156,6 +1257,10 @@ pub(crate) mod dev {
             let mut done = 0;
             for (x, (m, home)) in lent.into_iter().zip(ms.iter().zip(homes.iter())) {
                 let (i, k, t, now, uses) = x;
+                let t = if t.ptr == 0 {
+                    let Ok(b) = self.parts[0].be.alloc(m.len()) else { continue };
+                    GpuTensor::new(t.ty, t.rows, t.cols, b).with_scale(t.scale)
+                } else { t };
                 if !copy(&self.parts[0], m, *home, t.buf()) { continue; }
                 let p = &mut self.parts[0];
                 p.ts[(i & (1 << SHIFT) - 1) as usize] = t;
@@ -1184,16 +1289,50 @@ pub(crate) mod dev {
             let _ = self.parts[0].be.sync();
             done
         }
-        /// The bytes this process may still take on the first GPU: what was free when it opened, less what it uses now
-        /// and the part of the heap the driver does not keep resident (measured as the fixed part of the Vulkan reserve,
-        /// `reserve_vulkan_for`). Where the driver does not count the usage, its free bytes less that part.
+        /// `room_left` from the free bytes and heap usage at open and the heap usage now: `free` already lacks the usage
+        /// at open, so only what was added since counts against it.
+        fn room_from_usage(free: usize, opened_used: usize, used: usize, reserve: usize) -> usize {
+            free.saturating_sub(used.saturating_sub(opened_used).saturating_add(reserve))
+        }
+        /// The bytes this process may still take on the first GPU: what was free when it opened, less the heap usage
+        /// added since and the part of the heap the driver does not keep resident (measured as the fixed part of the
+        /// Vulkan reserve, `reserve_vulkan_for`). Where the driver does not count the usage, its free bytes less that
+        /// part.
         pub fn room_left(&self) -> usize {
             const UNHANDED: usize = 650 << 20;
             let Some(p) = self.parts.first() else { return 0 };
             match p.be.mem_used() {
-                Some(u) => self.free0.saturating_sub(u + UNHANDED),
+                Some(u) => Self::room_from_usage(self.free0, self.used0, u, UNHANDED),
                 None => p.be.mem_info().map_or(0, |m| m.0.saturating_sub(UNHANDED)),
             }
+        }
+        /// The scratch of a NemoChonk prompt chunk of `nt` tokens, allocated before its first layer: the recurrent layers'
+        /// `nemo_scratch` (`gdp` floats a token, `nemo_gdp_floats`) and the part's scratch for the indexer of `keys`
+        /// keys as `idx_attn_rows_dev` takes it. Returns the first `att` floats a token of `nemo_scratch` for the
+        /// attention's rows: the recurrent and the attention layers take turns, so they share it. None when it does
+        /// not fit.
+        pub fn prepare_nemo_chunk(&self, nt: usize, gdp: usize, att: usize, keys: usize, ih: usize, top: usize) -> Option<Buf> {
+            let p = self.parts.first()?;
+            let floats = gdp.max(att) * nt;
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * floats) {
+                *sc = None;
+                *sc = Some(p.be.alloc(4 * floats).ok()?);
+            }
+            let scratch = sc.as_ref()?;
+            let att = Buf::new(scratch.addr(), 4 * nt * att, scratch.clone());
+            drop(sc);
+            let nk = keys.max(1);
+            let block = ((32usize << 20) / nk).max(1).min(nt);
+            sections(p, &[0, 4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk, 0, 0])?;
+            Some(att)
+        }
+        /// Free a prompt's scratch (`prepare_nemo_chunk`) before the expert cache takes its room back.
+        pub fn finish_nemo_chunk(&self) {
+            let Some(p) = self.parts.first() else { return };
+            let _ = p.be.sync();
+            *self.nemo_scratch.lock().unwrap() = None;
+            *p.scr.lock().unwrap() = Buf::new(0, 0, ());
         }
         /// Drop the lent slots without copying them back (their model goes away).
         pub fn forget_lent(&mut self) { self.lent.clear(); self.lending = false; }
@@ -2348,9 +2487,8 @@ pub(crate) mod dev {
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if nt == 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (owned, ts) = self.tensors(p, &[&all])?;
-            let ch = h * (dk + r * (dk + dv));
-            // Scratch floats: qkv, conv out, alpha, beta, gate, read, the scan's records (each a block of nt rows).
-            let sizes = [ch, ch, h, r * h, h * dv, h * dv, 16 * h];
+            let sizes = super::nemo_gdp_sizes(h, dk, dv, r);
+            let ch = sizes[0];
             let total: usize = sizes.iter().map(|s| s * nt).sum();
             let mut sc = self.nemo_scratch.lock().unwrap();
             if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
@@ -2567,7 +2705,7 @@ pub(crate) mod dev {
                     // Room for a quarter more rows (at least 4096): doubling overshot --ctx by up to 2x and ran a long
                     // prompt out of VRAM. Short of VRAM, give back expert slots first.
                     self.kv.remove(&key);
-                    let bytes = per * (n + n / 4).max(4096);
+                    let bytes = rows_bytes(n, per);
                     let b = match self.parts.get(d)?.be.alloc(bytes) {
                         Ok(b) => b,
                         Err(_) => { self.release(d, bytes); self.parts[d].be.alloc(bytes).ok()? }
@@ -2578,6 +2716,11 @@ pub(crate) mod dev {
             };
             self.kv.get_mut(&key)?.1 = from;
             Some(from)
+        }
+        /// The VRAM the buffers under `rows` (key, bytes a row) on the first GPU take on when they grow to `n` rows
+        /// (`rows_room`): the rows already held count in the heap's usage.
+        pub fn rows_growth(&self, rows: &[(usize, usize)], n: usize) -> usize {
+            rows.iter().map(|&(key, per)| rows_grown(self.kv.get(&key).map_or(0, |(b, _)| b.len()), n, per)).sum()
         }
         /// The f16 copies of K and V rows (`hd` f32 values a row, already on the f16 grid, so the copy is exact) that stay
         /// on the first GPU under `key`: one allocation, K rows then as many V rows, so K and V move and fail together.
@@ -3287,15 +3430,25 @@ pub fn dev_set_reserve_vulkan(bytes: usize) { dev::set_reserve_vulkan(bytes) }
 pub fn reserve_vulkan_for(arch: &str, ctx: usize, chunk: usize) -> usize {
     match arch {
         // Measured on an RX 9070 XT (RADV's count of the process's VRAM less the weight budget) at chunks of 4096 and
-        // 8192 and 16K and 64K tokens: a chunk token takes 268 KiB, 144 KiB of them in the recurrent layer's scratch
-        // (`nemo_gdp_chunk_dev`), 113 KiB in the chunk's rows (`ChunkDev`) and the rest in the indexer attention's
-        // scratch; a context token 12.8 KiB of f16 K/V and f32 indexer rows in the 8 attention layers; fixed are about
-        // 600 MiB (the experts' three 64 MB staging slots, the indexer scores' 128 MB block, the decode path's caches)
-        // and the 650 MiB of the heap the kernel driver did not hand out (the most resident was 15.65 of 16.3 GB).
-        crate::nemochonk::ARCH => 1280 * (1 << 20) + 272 * (1 << 10) * chunk + 13 * (1 << 10) * ctx,
+        // 8192 and 16K and 64K tokens, before the attention's rows shared the recurrent layers' scratch: a chunk token
+        // took 268 KiB, 144 KiB of them in that scratch (`nemo_gdp_chunk_dev`), 113 KiB in the chunk's rows
+        // (`ChunkDev`) and the rest in the indexer attention's scratch; a context token 12.8 KiB of f16 K/V and f32
+        // indexer rows in the 8 attention layers; fixed are about 600 MiB (the experts' three 64 MB staging slots, the
+        // indexer scores' 128 MB block, the decode path's caches) and the 650 MiB of the heap the kernel driver did not
+        // hand out (the most resident was 15.65 of 16.3 GB). The chunk term stops at `RESERVED_CHUNK`: a larger chunk
+        // takes its room from the expert cache the prompt borrows, or runs in smaller chunks (`NemoModel::prefill`).
+        crate::nemochonk::ARCH => 1280 * (1 << 20) + 272 * (1 << 10) * chunk.min(crate::nemochonk::forward::RESERVED_CHUNK) + 13 * (1 << 10) * ctx,
         _ => 0,
     }
 }
+/// The blocks of `nemo_scratch` a NemoChonk recurrent layer on the card (`Dev::nemo_gdp_chunk_dev`) takes, floats a
+/// token each: q, k and v, the conv output, alpha, beta, gate, the read, the scan's records.
+fn nemo_gdp_sizes(h: usize, dk: usize, dv: usize, r: usize) -> [usize; 7] {
+    let ch = h * (dk + r * (dk + dv));
+    [ch, ch, h, r * h, h * dv, h * dv, 16 * h]
+}
+/// The floats a token of a prompt chunk takes in the recurrent layers' scratch (`nemo_gdp_sizes`).
+pub fn nemo_gdp_floats(h: usize, dk: usize, dv: usize, r: usize) -> usize { nemo_gdp_sizes(h, dk, dv, r).iter().sum() }
 /// The first GPU's backend, device name and (used, total) bytes of memory, for the server's side panel.
 pub fn dev_stats() -> Option<(&'static str, String, Option<(u64, u64)>)> {
     dev::get().map(|d| { let b = &d.lock().unwrap().parts[0].be; (b.name(), b.device(), b.mem_info().ok().map(|(f, t)| ((t - f) as u64, t as u64))) })

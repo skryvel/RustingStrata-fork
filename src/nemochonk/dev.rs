@@ -179,9 +179,10 @@ impl NemoDev {
 }
 
 /// The rows of a prompt chunk on the card (`forward_chunk_dev`), for up to `cap` tokens: the streams [token][3][n], the
-/// block input `cur`, the router input `routed`, the block output `upd` and the shared expert's rows `shared` ([token][n]
-/// each); the router logits [token][ne]; the latent `lat` and the routed sums `sums` ([token][nl]); the attention's
-/// projections `att` (`per_att` floats a token: q, k, v, indexer key, indexer query, indexer weights, each a block of rows).
+/// block input `cur`, the router input `routed`, the block output `upd` and the shared expert's rows `shared`
+/// ([token][n] each); the router logits [token][ne]; the latent `lat` and the routed sums `sums` ([token][nl]);
+/// the attention's rows `att` (q, k, v, indexer key, query and weights, then its output), a view of the recurrent
+/// layers' scratch (`Dev::prepare_nemo_chunk`).
 /// `ids`: the router's choice, `k` expert ids then `k` weights a token (`cap * k` words each); `host`: the same in
 /// host-mapped memory (buffer, pointer), where the host reads the choice without waiting for later work. None where
 /// the backend has no such memory.
@@ -190,11 +191,11 @@ pub(super) struct ChunkDev { pub cap: usize, pub xs: Buf, pub cur: Buf, pub rout
 
 impl ChunkDev {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(d: &Dev, n: usize, ne: usize, nl: usize, k: usize, per_att: usize, cap: usize) -> Option<Self> {
+    pub fn new(d: &Dev, n: usize, ne: usize, nl: usize, k: usize, cap: usize, att: Buf) -> Option<Self> {
         let host = be(d).alloc_host_mapped(8 * k * cap).ok().flatten().map(|(b, p)| (b, p as usize));
         Some(ChunkDev { cap, xs: zeros(d, 3 * n * cap)?, cur: zeros(d, n * cap)?, routed: zeros(d, n * cap)?, upd: zeros(d, n * cap)?,
                         shared: zeros(d, n * cap)?, logits: zeros(d, ne * cap)?, lat: zeros(d, nl * cap)?, sums: zeros(d, nl * cap)?,
-                        att: zeros(d, per_att * cap)?, ids: zeros(d, 2 * k * cap)?, host })
+                        att, ids: zeros(d, 2 * k * cap)?, host })
     }
 
     /// The streams of token `t`.

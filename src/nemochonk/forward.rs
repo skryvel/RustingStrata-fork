@@ -120,6 +120,10 @@ pub struct NemoModel<'a> {
 /// The prompt chunk when `STRATA_NEMO_CHUNK` is unset (a tensor dump takes the prompt whole).
 pub const DEFAULT_CHUNK: usize = 4096;
 
+/// The largest prompt chunk the Vulkan reserve holds room for (`deepseek::mat::reserve_vulkan_for`). A larger one
+/// takes the room for its buffers from the expert cache the prompt borrows (`lend_begin`), or runs in halves.
+pub const RESERVED_CHUNK: usize = 8192;
+
 /// The models opened so far (`NemoModel::id`).
 static MODELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The prompt-chunk stages that fell back to the CPU, each said once (`cpu_fallback`).
@@ -786,13 +790,31 @@ impl<'a> NemoModel<'a> {
     pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
 
     /// Run `toks` through the model; logits only for the last one. All but the last go in chunks of
-    /// `STRATA_NEMO_CHUNK` tokens (default `DEFAULT_CHUNK`; a tensor dump takes the prompt whole).
+    /// `STRATA_NEMO_CHUNK` tokens (default `DEFAULT_CHUNK`; a tensor dump takes the prompt whole). An on-card chunk
+    /// larger than `RESERVED_CHUNK` runs only where the prompt can borrow the expert cache with room for its buffers
+    /// beside two layers' staging (`lend_begin`); otherwise the chunks are halved until it can or they are that size.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
         let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if self.dumping() { usize::MAX } else { DEFAULT_CHUNK });
         let mut done = 0;
+        let mut limit = chunk.max(1);
         self.prompt_end = self.toks.len() + toks.len();
         while done < toks.len() {
-            let n = (toks.len() - done).min(chunk.max(1));
+            let mut n = (toks.len() - done).min(limit);
+            // A loan taken for smaller chunks (a server's warm-up, an earlier prompt not followed by decode) was planned
+            // without room for these chunk's buffers: it ends, and the loan is planned again.
+            if self.cdev.as_ref().is_some_and(|c| c.cap < n) && self.lend.lock().unwrap().is_some() {
+                self.lend_end();
+            }
+            while n > RESERVED_CHUNK && !self.dumping() && !self.force_host && std::env::var_os("STRATA_NEMO_NOCHUNKDEV").is_none() {
+                self.open_gdev();
+                if self.gdev.is_empty() || self.ndev.is_none() { break; }
+                let mut l = self.lend.lock().unwrap();
+                if l.is_none() { *l = self.lend_begin(n); }
+                if l.is_some() { break; }
+                limit = (n / 2).max(RESERVED_CHUNK);
+                crate::detail!("nemochonk: no room for {n}-token prompt chunks beside the expert cache's staging; {limit}-token chunks");
+                n = (toks.len() - done).min(limit);
+            }
             let last = done + n == toks.len();
             let out = self.forward(&toks[done..done + n], last);
             done += n;
@@ -941,10 +963,16 @@ impl<'a> NemoModel<'a> {
         let (n, nt) = (self.cfg.n_embd, toks.len());
         if nt > 65535 { return None; }
         let lock = || dev::get().unwrap().lock().unwrap();
-        if self.cdev.as_ref().is_none_or(|c| c.cap < nt) {
+        // The loan of the expert cache, planned with room for the buffers below, comes first: the lent slots the
+        // staging does not take are freed before these are allocated.
+        self.lend_chunk(nt);
+        let cfg = &self.cfg;
+        let gdp = crate::deepseek::mat::nemo_gdp_floats(cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
+        let att = lock().prepare_nemo_chunk(nt, gdp, att_widths(cfg).iter().sum(), p0 + nt, cfg.idx_heads, cfg.idx_top_k)?;
+        if let Some(c) = self.cdev.as_mut().filter(|c| c.cap >= nt) { c.att = att; } else {
             self.cdev = None;
             let cfg = &self.cfg;
-            self.cdev = Some(ChunkDev::new(&lock(), n, cfg.n_expert, cfg.latent, cfg.n_used, att_widths(cfg).iter().sum(), nt)?);
+            self.cdev = Some(ChunkDev::new(&lock(), n, cfg.n_expert, cfg.latent, cfg.n_used, nt, att)?);
             self.kvh = None;
             let na = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
             self.kvh = lock().parts[0].be.alloc_host_mapped(4 * na * nt * (2 * cfg.head_dim + cfg.idx_dim)).ok().flatten().map(|(b, p)| (b, p as usize, nt));
@@ -964,7 +992,6 @@ impl<'a> NemoModel<'a> {
             }
             lock().parts[0].be.put(&xs, &c.xs, 0).expect("nemochonk: chunk embedding");
         }
-        self.lend_chunk();
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
         // The attention layers whose cache rows wait in `kvh` (layer, slot).
         let mut pend: Vec<(usize, usize)> = vec![];
@@ -2118,7 +2145,7 @@ impl<'a> NemoModel<'a> {
     /// two layers' staging of the experts off the card; the other slots are lent (`Dev::lend`). None (the experts
     /// stream through the three slots) with more than one GPU, when that room cannot be found,
     /// or when an off-card expert has no home in the arena (`--arena`) to copy from.
-    fn lend_begin(&self) -> Option<Lend> {
+    fn lend_begin(&self, nt: usize) -> Option<Lend> {
         use crate::deepseek::mat::dev;
         if self.dumping() { return None; }
         let (cfg, ne) = (&self.cfg, self.cfg.n_expert);
@@ -2144,15 +2171,40 @@ impl<'a> NemoModel<'a> {
             v
         }).collect();
         // The staging (two places a layer for each of the most experts off the card in a layer) takes the lent slots
-        // first; the rest is allocated in the room this process has left.
+        // first, and the lent slots it does not take are freed. The new staging and the prompt's buffers must fit in
+        // the room this process has left with that: the chunk's rows (`ChunkDev`, unless they are there), the
+        // scratch of the recurrent layers and of the indexer (`Dev::prepare_nemo_chunk`), what the K/V and indexer
+        // rows on the card grow by to the prompt's end (the rows they hold, such as a follow-up turn's, count in the
+        // heap's usage already), and a margin.
         const MARGIN: usize = 256 << 20;
         let room = d.room_left();
+        let gdp = 4 * nt * crate::deepseek::mat::nemo_gdp_floats(cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
+        let rows = if self.cdev.as_ref().is_some_and(|c| c.cap >= nt) { 0 } else {
+            4 * nt * (7 * cfg.n_embd + cfg.n_expert + 2 * cfg.latent + 2 * cfg.n_used)
+        };
+        let nk = self.prompt_end.max(1);
+        let block = ((32usize << 20) / nk).max(1).min(nt);
+        let indexer = 4 * (nt * (cfg.idx_heads + cfg.idx_top_k + 1) + block * nk);
+        let cards: Vec<(usize, usize)> = (0..cfg.n_layer).filter(|&il| !cfg.recurrent(il))
+            .flat_map(|il| [(self.card_key(il, 0), 4 * cfg.head_dim), (self.card_key(il, 1), 4 * cfg.idx_dim)]).collect();
+        let kv = d.rows_growth(&cards, self.prompt_end);
+        let need = rows + gdp + indexer + kv + MARGIN;
         let maxr = res.iter().map(|v| v.len()).max().unwrap_or(0);
-        let (keep, most) = (0..=maxr).rev().find_map(|keep| {
+        let mut nearest = (usize::MAX, 0usize);  // the smallest shortfall, at which number of kept experts
+        let plan = (0..=maxr).rev().find_map(|keep| {
             let most = ne - res.iter().map(|v| v.len().min(keep)).min().unwrap_or(0);
             let lent: usize = res.iter().map(|v| v.len().saturating_sub(keep)).sum();
-            ((2 * most).saturating_sub(lent) * slot + MARGIN <= room).then_some((keep, most))
-        })?;
+            let fresh = (2 * most).saturating_sub(lent) * slot;
+            let freed = lent.saturating_sub(2 * most) * slot;
+            let short = (fresh + need).saturating_sub(room + freed);
+            if short < nearest.0 { nearest = (short, keep); }
+            (short == 0).then_some((keep, most))
+        });
+        let Some((keep, most)) = plan else {
+            crate::detail!("nemochonk: {nt}-token prompt chunks need {} MiB more than the {} MiB left beside the expert cache's staging ({} experts a layer kept)",
+                nearest.0 >> 20, room >> 20, nearest.1);
+            return None;
+        };
         // The matrices the staging takes, per layer the experts not kept in ascending order, need homes in the arena:
         // without them nothing is lent, so the cache is not copied back in from the file.
         let ms: Vec<&[u8]> = res.iter().zip(&mats).flat_map(|(v, l)| {
@@ -2167,6 +2219,13 @@ impl<'a> NemoModel<'a> {
         let (ul, dl) = (mats[0][0].0.data.len(), mats[0][0].1.data.len());
         let mut pool: std::collections::HashMap<usize, Vec<u64>> = Default::default();
         for &(n, a) in &lent { pool.entry(n).or_default().push(a); }
+        // The lent slots the staging does not take give their VRAM back.
+        let mut unused = vec![];
+        for (&n, v) in &mut pool {
+            let needed = if n == ul && n == dl { 4 * most } else if n == ul || n == dl { 2 * most } else { 0 };
+            if v.len() > needed { unused.extend(v.drain(needed..)); }
+        }
+        let freed = d.shed_lent(&unused);
         let mut spare = vec![];
         let mut place = |n: usize, d: &dev::Dev| -> Option<u64> {
             if let Some(a) = pool.get_mut(&n).and_then(|v| v.pop()) { return Some(a); }
@@ -2196,8 +2255,8 @@ impl<'a> NemoModel<'a> {
         let mut copies = vec![vec![]; mats.len()];
         for ((&(m, _, dst, _), mm), h) in want.iter().zip(&ms).zip(&homes) { copies[m].push((h.unwrap(), dst, mm.len())); }
         let fresh: usize = spare.iter().map(|b| b.len()).sum();
-        crate::detail!("nemochonk: the prompt borrows {:.2} GiB of the expert cache: {keep} experts a layer stay in VRAM, the staging holds 2 x {most} ({:.2} GiB, {:.2} GiB of it new)",
-            lent_bytes as f64 / (1u64 << 30) as f64, (2 * most * (ul + dl)) as f64 / (1u64 << 30) as f64, fresh as f64 / (1u64 << 30) as f64);
+        crate::detail!("nemochonk: the prompt borrows {:.2} GiB of the expert cache ({:.2} GiB freed): {keep} experts a layer stay in VRAM, the staging holds 2 x {most} ({:.2} GiB, {:.2} GiB of it new)",
+            lent_bytes as f64 / (1u64 << 30) as f64, freed as f64 / (1u64 << 30) as f64, (2 * most * (ul + dl)) as f64 / (1u64 << 30) as f64, fresh as f64 / (1u64 << 30) as f64);
         let n = mats.len();
         Some(Lend { spare, moe, at, copies, copied: vec![0; n], done: [0; 2], uses: vec![vec![0; ne]; n] })
     }
@@ -2205,9 +2264,9 @@ impl<'a> NemoModel<'a> {
     /// The start of an on-card prompt chunk: the prompt's hold on the expert cache (`lend_begin`) on its first chunk,
     /// then the copies of the first two MoE layers. The chunk before ended with a wait for the card, so both staging
     /// halves are free.
-    fn lend_chunk(&self) {
+    fn lend_chunk(&self, nt: usize) {
         let mut g = self.lend.lock().unwrap();
-        if g.is_none() { *g = self.lend_begin(); }
+        if g.is_none() { *g = self.lend_begin(nt); }
         let Some(l) = g.as_mut() else { return };
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         let be = &d.parts[0].be;
@@ -2225,14 +2284,23 @@ impl<'a> NemoModel<'a> {
         Ok(())
     }
 
-    /// The end of a prompt, when decode resumes: the lent slots get their experts back, then the budget's room that is
-    /// left takes the experts the prompt routed most tokens to, into the staging's own buffers first (`Dev::restore`).
-    fn lend_end(&self) {
-        let Some(l) = self.lend.lock().unwrap().take() else { return };
+    /// The end of a prompt, when decode resumes: the prompt's buffers (`ChunkDev`, `Dev::prepare_nemo_chunk`) are
+    /// freed, the lent slots get their experts back, then the budget's room that is left takes the experts the prompt
+    /// routed most tokens to, into the staging's own buffers first (`Dev::restore`).
+    fn lend_end(&mut self) {
+        let l = self.lend.lock().unwrap().take();
+        if self.cdev.is_some() || l.is_some() {
+            let Some(dv) = crate::deepseek::mat::dev::get() else { return };
+            let d = dv.lock().unwrap();
+            let _ = d.parts[0].be.sync();
+            self.cdev = None;
+            self.kvh = None;
+            d.finish_nemo_chunk();
+        }
+        let Some(l) = l else { return };
         let Some(dv) = crate::deepseek::mat::dev::get() else { return };
         let t = std::time::Instant::now();
         let mut d = dv.lock().unwrap();
-        let _ = d.parts[0].be.sync();
         let Lend { spare, moe, uses, .. } = l;
         let mut order: Vec<(u32, usize, usize)> = vec![];
         for (il, m) in moe.iter().enumerate() {
