@@ -537,6 +537,15 @@ pub trait Backend: Send {
     fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_kv not implemented", self.name())
     }
+    /// NemoChonk attention layer, `nt` tokens of a prompt chunk: token t's K and V rows (`hd` floats at `k`, `v` + t hd)
+    /// into the f16 caches `kc`, `vc` (row t, as `nemo_kv` rounds them) and its indexer key (`id` floats, layer-normed
+    /// with `nw`, `nb`) into the f32 cache `ic`; with `hk` nonzero the same rounded values as f32 to `hk`, `hv`, `hi`
+    /// as well. The `ih` indexer weights a token at `wi` go to `wo` times `ws`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_kv_rows(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _wi: u64, _wo: u64, _hk: [u64; 3],
+                    _nt: usize, _hd: usize, _id: usize, _ih: usize, _eps: f32, _ws: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_kv_rows not implemented", self.name())
+    }
     /// NemoChonk attention, one token: `nh` query heads over one K/V head, softmax over the first `n` (<= 2048) cached keys.
     #[allow(clippy::too_many_arguments)]
     fn nemo_attn(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _n: usize, _hd: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {

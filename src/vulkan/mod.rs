@@ -107,6 +107,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_read", include_bytes!("spv/nemo_read.spv")),
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
+    ("nemo_kv_rows", include_bytes!("spv/nemo_kv_rows.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
     ("idx_score", include_bytes!("spv/idx_score.spv")),
@@ -2036,6 +2037,12 @@ impl Backend for Vk {
     fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
         anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
         self.run("nemo_kv", &[], [1, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
+    }
+    fn nemo_kv_rows(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, wi: u64, wo: u64, hk: [u64; 3],
+                    nt: usize, hd: usize, id: usize, ih: usize, eps: f32, ws: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(id <= 256 && ih <= 256 && hd % 2 == 0 && nt <= 65535, "nemo_kv_rows: {nt} rows of {hd} and {id} are over the kernel's limits");
+        if nt == 0 { return Ok(()); }
+        self.run("nemo_kv_rows", &[], [nt, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &wi, &wo, &hk[0], &hk[1], &hk[2], &(hd as u32), &(id as u32), &(ih as u32), &eps, &ws])
     }
     fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");

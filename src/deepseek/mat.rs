@@ -16,6 +16,17 @@ pub(crate) mod dev {
     /// The activation rows of a call (`relu2_core`): on the host, or `nt` rows at a device address on the first GPU.
     #[derive(Clone, Copy)]
     enum Rows<'a> { Host(&'a [f32]), Dev { addr: u64, nt: usize } }
+    /// Where `idx_attn` finds the cache rows and the indexer's queries and weights: all on the host (the cache rows up to
+    /// the chunk's last, the weights scaled), or the chunk's on the card (`KvSrc`).
+    enum Keys<'a> { Host { ik: &'a [f32], k: &'a [f32], v: &'a [f32], iq: &'a [f32], w: &'a [f32] }, Card(&'a KvSrc<'a>) }
+    /// A prompt chunk's attention rows on the card for `Dev::idx_attn_card`: the projections' K, V and indexer-key rows
+    /// (`k_at`, `v_at`, `ik_at`, before rounding and the key's layer norm with `nw`, `nb`, `eps`), the indexer queries
+    /// `iq_at` and raw weights `w_at` (times `wscale` on the card); `k`, `v`, `ik` the host's cache rows before the chunk;
+    /// `host` the addresses for the host's copy of the chunk's rounded rows (K, V, indexer keys as f32), or None; `room`
+    /// the rows the caches should hold without growing (the prompt's end), so that a later chunk neither waits for the
+    /// old buffer to be freed nor puts all earlier rows up again.
+    pub struct KvSrc<'a> { pub k_at: u64, pub v_at: u64, pub ik_at: u64, pub iq_at: u64, pub w_at: u64, pub nw: u64, pub nb: u64, pub eps: f32, pub wscale: f32,
+                           pub k: &'a [f32], pub v: &'a [f32], pub ik: &'a [f32], pub host: Option<[u64; 3]>, pub room: usize }
     /// Scratch slot for experts that missed the VRAM cache: copied up per use, so the CPU never dequantises them.
     pub const STAGE: usize = 16 << 20;
     pub const STAGED: u32 = u32::MAX;
@@ -2727,7 +2738,7 @@ pub(crate) mod dev {
         /// a kernel refuses (nothing is changed but the rows on the card, which the old path uses as they are).
         #[allow(clippy::too_many_arguments)]
         pub fn idx_attn_rows(&mut self, ikey: usize, kvkey: usize, p0: usize, ik: &[f32], k: &[f32], v: &[f32], q: &[f32], iq: &[f32], w: &[f32], nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<Vec<f32>> {
-            self.idx_attn(ikey, kvkey, p0, ik, k, v, Rows::Host(q), 0, iq, w, nh, hd, ih, id, top)
+            self.idx_attn(ikey, kvkey, p0, Keys::Host { ik, k, v, iq, w }, Rows::Host(q), 0, nh, hd, ih, id, top)
         }
         /// `idx_attn_rows` with the queries [t][nh][hd] at device address `q` on the first GPU and the output written to
         /// `out` there, queued: no upload of the queries and no readback. None as there; `q` is not written, so the
@@ -2735,36 +2746,87 @@ pub(crate) mod dev {
         #[allow(clippy::too_many_arguments)]
         pub fn idx_attn_rows_dev(&mut self, ikey: usize, kvkey: usize, p0: usize, ik: &[f32], k: &[f32], v: &[f32], q: u64, out: u64, iq: &[f32], w: &[f32], nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<()> {
             if ih == 0 || out == 0 { return None; }
-            self.idx_attn(ikey, kvkey, p0, ik, k, v, Rows::Dev { addr: q, nt: w.len() / ih }, out, iq, w, nh, hd, ih, id, top).map(|_| ())
+            self.idx_attn(ikey, kvkey, p0, Keys::Host { ik, k, v, iq, w }, Rows::Dev { addr: q, nt: w.len() / ih }, out, nh, hd, ih, id, top).map(|_| ())
+        }
+        /// `idx_attn_rows_dev` with the chunk's rows still where its projections left them (`src`, see `KvSrc`): they
+        /// go into the caches on the card there (`Backend::nemo_kv_rows`), so nothing waits on the host. The host's copy
+        /// of the cache comes back on its own (`KvSrc::host`), read once the chunk is through. None as there, with nothing
+        /// queued but the rows on the card.
+        #[allow(clippy::too_many_arguments)]
+        pub fn idx_attn_card(&mut self, ikey: usize, kvkey: usize, p0: usize, nt: usize, src: &KvSrc, q: u64, out: u64, nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<()> {
+            if ih == 0 || out == 0 { return None; }
+            self.idx_attn(ikey, kvkey, p0, Keys::Card(src), Rows::Dev { addr: q, nt }, out, nh, hd, ih, id, top).map(|_| ())
         }
         #[allow(clippy::too_many_arguments)]
-        fn idx_attn(&mut self, ikey: usize, kvkey: usize, p0: usize, ik: &[f32], k: &[f32], v: &[f32], q: Rows, out_at: u64, iq: &[f32], w: &[f32], nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<Vec<f32>> {
+        fn idx_attn(&mut self, ikey: usize, kvkey: usize, p0: usize, keys: Keys, q: Rows, out_at: u64, nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<Vec<f32>> {
             let be = &self.parts.first()?.be;
             if be.name() != "vulkan" || !(1..=4).contains(&ih) || ih == 0 || id == 0 || hd == 0 || top == 0 { return None; }
-            let nt = w.len() / ih;
-            let nk = ik.len() / id;
+            let nt = match (&keys, &q) { (Keys::Host { w, .. }, _) => w.len() / ih, (Keys::Card(_), Rows::Dev { nt, .. }) => *nt, _ => return None };
+            let nk = p0 + nt;
             let q_ok = match q { Rows::Host(q) => q.len() == nt * nh * hd, Rows::Dev { nt: n, .. } => n == nt };
-            if nt == 0 || nk != p0 + nt || !q_ok || iq.len() != nt * ih * id || k.len() != nk * hd
-                || be.kv_words(k.len(), hd) != k.len() || be.kv_words_v(v.len(), hd) != v.len() { return None; }
-            let kaddr = self.rows_on_card(ikey, p0, bytes_of(ik), 4 * id)?;
+            if nt == 0 || !q_ok || be.kv_words(hd, hd) != hd || be.kv_words_v(hd, hd) != hd { return None; }
+            if let Keys::Host { ik, k, v, iq, .. } = &keys && (ik.len() != nk * id || iq.len() != nt * ih * id || k.len() != nk * hd || v.len() != k.len()) { return None; }
+            if let Keys::Card(s) = &keys && (s.ik.len() < p0 * id || s.k.len() < p0 * hd || s.v.len() < p0 * hd) { return None; }
             let mut t = std::time::Instant::now();
-            let (ka, va) = self.kv_rows_f16(kvkey, p0, k, v, hd)?;
+            let (kaddr, ka, va) = match &keys {
+                Keys::Host { ik, k, v, .. } => {
+                    let kaddr = self.rows_on_card(ikey, p0, bytes_of(ik), 4 * id)?;
+                    let (ka, va) = self.kv_rows_f16(kvkey, p0, k, v, hd)?;
+                    (kaddr, ka, va)
+                }
+                // The rows before the chunk from the host where the card lacks them (a new or grown buffer), the
+                // chunk's own on the card below.
+                Keys::Card(s) => {
+                    let half = |x: &[f32]| x.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect::<Vec<u16>>();
+                    let room = nk.max(s.room);
+                    let from = self.rows_room(0, ikey, p0, room, 4 * id)?;
+                    let be = &self.parts[0].be;
+                    let (b, f) = self.kv.get_mut(&ikey)?;
+                    if from < p0 { be.htod(bytes_of(&s.ik[from * id..p0 * id]), b, from * 4 * id).ok()?; }
+                    *f = nk;
+                    let kaddr = b.addr();
+                    let rb = 2 * hd;
+                    let from = self.rows_room(0, kvkey, p0, room, 2 * rb)?;
+                    let be = &self.parts[0].be;
+                    let (b, f) = self.kv.get_mut(&kvkey)?;
+                    let cap = b.len() / (2 * rb);
+                    if from < p0 {
+                        be.htod(bytes_of(&half(&s.k[from * hd..p0 * hd])), b, from * rb).ok()?;
+                        be.htod(bytes_of(&half(&s.v[from * hd..p0 * hd])), b, (cap + from) * rb).ok()?;
+                    }
+                    *f = nk;
+                    (kaddr, b.addr(), b.addr() + (cap * rb) as u64)
+                }
+            };
             let (p, row) = (&self.parts[0], nh * hd);
             let block = ((32usize << 20) / nk).max(1).min(nt);
             let piece = PIECE.min(nt);
-            // The queries and the output need room here only when they come from and go to the host.
+            // The queries and the output need room here only when they come from and go to the host, the indexer
+            // queries only when they come from there.
             let qo = if matches!(q, Rows::Host(_)) { 4 * piece * row } else { 0 };
-            let (b, o) = sections(p, &[4 * iq.len(), 4 * w.len(), 4 * nt * top, 4 * nt, 4 * block * nk, qo, qo])?;
+            let iqb = if let Keys::Host { iq, .. } = &keys { 4 * iq.len() } else { 0 };
+            let (b, o) = sections(p, &[iqb, 4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk, qo, qo])?;
             let a = |i: usize| b.addr() + o[i] as u64;
-            p.be.put(iq, &b, 0).ok()?;
-            p.be.put(w, &b, o[1] / 4).ok()?;
+            let iqa = match &keys {
+                Keys::Host { iq, w, .. } => {
+                    p.be.put(iq, &b, 0).ok()?;
+                    p.be.put(w, &b, o[1] / 4).ok()?;
+                    a(0)
+                }
+                Keys::Card(s) => {
+                    let h = |i: usize| s.host.map_or(0, |h| h[i]);
+                    p.be.nemo_kv_rows(s.k_at, s.v_at, s.ik_at, s.nw, s.nb, ka + (2 * p0 * hd) as u64, va + (2 * p0 * hd) as u64, kaddr + (4 * p0 * id) as u64,
+                        s.w_at, a(1), [h(0), h(1), h(2)], nt, hd, id, ih, s.eps, s.wscale).ok()?;
+                    s.iq_at
+                }
+            };
             attp(2, &mut t, &*p.be, true);
             // Queries before `sel` see at most `top` keys: idx_select keeps all of them without reading a score.
             let sel = top.saturating_sub(p0).min(nt);
             p.be.idx_select(a(4), a(2), a(3), sel, p0, p0 + sel, top, top).ok()?;
             for s0 in (sel..nt).step_by(block) {
                 let s1 = (s0 + block).min(nt);
-                p.be.idx_score_f16_keys(a(0) + (4 * s0 * ih * id) as u64, a(1) + (4 * s0 * ih) as u64, kaddr, a(4), s1 - s0, p0 + s1, ih, id).ok()?;
+                p.be.idx_score_f16_keys(iqa + (4 * s0 * ih * id) as u64, a(1) + (4 * s0 * ih) as u64, kaddr, a(4), s1 - s0, p0 + s1, ih, id).ok()?;
                 attp(0, &mut t, &*p.be, true);
                 p.be.idx_select(a(4), a(2) + (4 * s0 * top) as u64, a(3) + (4 * s0) as u64, s1 - s0, p0 + s0, p0 + s1, top, top).ok()?;
                 attp(5, &mut t, &*p.be, true);
@@ -3117,6 +3179,11 @@ pub fn gdn_scan(qkv: &[f32], beta: &[f32], alpha: &[f32], w: &[f32], dtb: &[f32]
 #[allow(clippy::too_many_arguments)]
 pub fn idx_attn_rows(ikey: usize, kvkey: usize, p0: usize, ik: &[f32], k: &[f32], v: &[f32], q: &[f32], iq: &[f32], w: &[f32], nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<Vec<f32>> {
     dev::get()?.lock().unwrap().idx_attn_rows(ikey, kvkey, p0, ik, k, v, q, iq, w, nh, hd, ih, id, top)
+}
+/// `Dev::idx_attn_card` on the open GPU path (None without one).
+#[allow(clippy::too_many_arguments)]
+pub fn idx_attn_card(ikey: usize, kvkey: usize, p0: usize, nt: usize, src: &dev::KvSrc, q: u64, out: u64, nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<()> {
+    dev::get()?.lock().unwrap().idx_attn_card(ikey, kvkey, p0, nt, src, q, out, nh, hd, ih, id, top)
 }
 /// `Dev::idx_attn_rows_dev` on the open GPU path (None without one).
 #[allow(clippy::too_many_arguments)]
