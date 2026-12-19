@@ -648,7 +648,7 @@ pub(crate) mod dev {
         assert_eq!(super::reserve_for("", 0, 0), 0);
         // NemoChonk's buffers are Vulkan's alone (`reserve_vulkan_for`): nothing for CUDA and HIP.
         assert_eq!(super::reserve_for(crate::nemochonk::ARCH, 65536, 4096), 0);
-        assert_eq!(super::reserve_vulkan_for(crate::nemochonk::ARCH, 1 << 18, 1024), 512 * mib + (220 << 10) * 1024 + (15 << 10) * (1 << 18));
+        assert_eq!(super::reserve_vulkan_for(crate::nemochonk::ARCH, 1 << 18, 1024), 1280 * mib + (272 << 10) * 1024 + (13 << 10) * (1 << 18));
         assert_eq!(super::reserve_vulkan_for("gemma4", 1 << 18, 1024), 0);
     }
     /// The public setter `Engine::own_reserve` calls reaches the same value `open` reads into `capped_budget`, and
@@ -3052,12 +3052,13 @@ pub fn dev_set_reserve_vulkan(bytes: usize) { dev::set_reserve_vulkan(bytes) }
 /// scratch on the card there; CUDA and HIP have neither. 0 for the others.
 pub fn reserve_vulkan_for(arch: &str, ctx: usize, chunk: usize) -> usize {
     match arch {
-        // Computed from the buffers of the prompt path, with a quarter on top: a chunk token takes 172 KB in the
-        // recurrent layer's scratch (`nemo_gdp_chunk`, 3072 x 16896 channels) and a few KB in the routed experts'
-        // sums and tables (`relu2_chunk`, whose GEMM scratch is bounded by its units); fixed are the experts' three
-        // 64 MB staging slots, the indexer scores' 128 MB block and the decode path's caches. A context token keeps
-        // 1.5 KB of f16 K/V and f32 indexer rows on the card in each of the 8 attention layers.
-        crate::nemochonk::ARCH => 512 * (1 << 20) + 220 * (1 << 10) * chunk + 15 * (1 << 10) * ctx,
+        // Measured on an RX 9070 XT (RADV's count of the process's VRAM less the weight budget) at chunks of 4096 and
+        // 8192 and 16K and 64K tokens: a chunk token takes 268 KiB, 144 KiB of them in the recurrent layer's scratch
+        // (`nemo_gdp_chunk_dev`), 113 KiB in the chunk's rows (`ChunkDev`) and the rest in the indexer attention's
+        // scratch; a context token 12.8 KiB of f16 K/V and f32 indexer rows in the 8 attention layers; fixed are about
+        // 600 MiB (the experts' three 64 MB staging slots, the indexer scores' 128 MB block, the decode path's caches)
+        // and the 650 MiB of the heap the kernel driver did not hand out (the most resident was 15.65 of 16.3 GB).
+        crate::nemochonk::ARCH => 1280 * (1 << 20) + 272 * (1 << 10) * chunk + 13 * (1 << 10) * ctx,
         _ => 0,
     }
 }

@@ -789,28 +789,31 @@ impl Engine {
     /// The VRAM a model's own forward needs beyond its weight budget and `--vram-margin`: the K/V cache, the state and
     /// the prompt scratch, which are allocated after the budget fills. `deepseek::mat::reserve_for` turns `--ctx` and
     /// the prefill chunk into a size; 0 for the architectures without a measurement. Only when `--vram-margin` was
-    /// given: without it the budget is the fraction's, as before the floor. Called where the architecture is known,
-    /// before its forward opens the GPUs.
+    /// given: without it the budget is the fraction's, as before the floor, but for NemoChonk's prompt path on Vulkan,
+    /// whose chunk scratch grows with `STRATA_NEMO_CHUNK` past what the fraction leaves free. Called where the
+    /// architecture is known, before its forward opens the GPUs.
     fn own_reserve(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
-        if !self.margin_given() {
-            // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
-            if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
-                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
-            }
-            return;
-        }
         // What the engines read: `--ctx` through `crate::ctx_limit`, else the trained context (Hy4 and Raon default to
         // 32768 when the file does not say).
         let trained = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64()).map(|v| v as usize)
             .unwrap_or(if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::raon::ARCH { 32768 } else { self.ctx });
         let ctx = rusting_strata::ctx_limit(trained);
-        rusting_strata::deepseek::mat::dev_set_reserve(rusting_strata::deepseek::mat::reserve_for(arch, ctx, own_chunk(arch)));
         // NemoChonk's rows on the card grow with the tokens a session holds, not with the trained context (1M tokens,
         // 15 GB of reserve): `--ctx` when given, else at most 65536 tokens.
         let ctx_vk = if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) == 0 { ctx.min(1 << 16) } else { ctx };
-        rusting_strata::deepseek::mat::dev_set_reserve_vulkan(rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, own_chunk(arch)));
+        let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, own_chunk(arch));
+        if !self.margin_given() {
+            // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
+            if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
+                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
+            }
+            rusting_strata::deepseek::mat::dev_set_reserve_vulkan(reserve_vk);
+            return;
+        }
+        rusting_strata::deepseek::mat::dev_set_reserve(rusting_strata::deepseek::mat::reserve_for(arch, ctx, own_chunk(arch)));
+        rusting_strata::deepseek::mat::dev_set_reserve_vulkan(reserve_vk);
     }
 
     /// Models on their own code path never call `Engine::runner`, the only place that reads a calibration file.
