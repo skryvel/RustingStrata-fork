@@ -402,17 +402,18 @@ fn idx_select_matches_host() {
     }
 }
 
-/// `attn_sel` with one K/V head for 16 query heads of 256 (NemoChonk's shape, the wide kernel) over f16 rows and
-/// per-query key lists of 40, 17, 1, 33, 16 and 0 keys; also 24 and 32 heads (3 and 4 a warp), the others it takes.
+/// `attn_sel` with one K/V head for 16 query heads of 256 (NemoChonk's shape) over f16 rows and per-query key lists
+/// of 40, 17, 1, 33, 16, 0 and 100 keys: the cooperative-matrix kernel (f16 Q and softmax weights; the wide f32
+/// kernel where the device refuses it); also 24 and 32 heads (3 and 4 a warp) on the wide f32 kernel.
 #[test]
 fn attn_sel_one_kv_head_matches_host() {
     let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
     let g: &dyn Backend = &vk;
-    let mut s = 41;
-    let (hd, nkv, ns) = (256usize, 90usize, 40usize);
-    let cnt: Vec<i32> = vec![40, 17, 1, 33, 16, 0];
+    let (hd, nkv, ns) = (256usize, 90usize, 100usize);
+    let cnt: Vec<i32> = vec![40, 17, 1, 33, 16, 0, 100];
     let nt = cnt.len();
     for nh in [16usize, 24, 32] {
+        let mut s = 41 + nh as u64;
         let (q, kc, vc) = (rand(nt * nh * hd, &mut s, 1.0), rand(nkv * hd, &mut s, 3.0), rand(nkv * hd, &mut s, 1.0));
         let (kc, vc): (Vec<f32>, Vec<f32>) = (kc.iter().map(|&x| r16(x)).collect(), vc.iter().map(|&x| r16(x)).collect());
         let bits = |v: &[f32]| v.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>();
@@ -421,6 +422,7 @@ fn attn_sel_one_kv_head_matches_host() {
         let scale = 1.0 / (hd as f32).sqrt();
         g.attn_sel(qb.addr(), kb.addr(), vb.addr(), ib.addr(), cb.addr(), ob.addr(), nt, nh, 1, hd, ns, scale).unwrap();
         let got: Vec<f32> = common::down(g, &ob);
+        let tol = if nh == 16 { 2e-3 } else { 1e-5 };
         for t in 0..nt {
             let keys = &idx[t * ns..t * ns + cnt[t] as usize];
             let mut want = vec![0f32; nh * hd];
@@ -433,7 +435,7 @@ fn attn_sel_one_kv_head_matches_host() {
                 for (x, &j) in p.iter().zip(keys) { for e in 0..hd { want[h * hd + e] += (x - mx).exp() / z * vc[j as usize * hd + e]; } }
             }
             let o = &got[t * nh * hd..(t + 1) * nh * hd];
-            assert!(if keys.is_empty() { o.iter().all(|&x| x == 0.0) } else { rel(o, &want) < 1e-5 }, "attn_sel {nh} heads query {t}: rel err {:e}", rel(o, &want));
+            assert!(if keys.is_empty() { o.iter().all(|&x| x == 0.0) } else { rel(o, &want) < tol }, "attn_sel {nh} heads query {t}: rel err {:e}", rel(o, &want));
         }
     }
 }

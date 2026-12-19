@@ -112,6 +112,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("idx_select", include_bytes!("spv/idx_select.spv")),
     ("idx_score_cm", include_bytes!("spv/idx_score_cm.spv")),
     ("attn_sel_wide", include_bytes!("spv/attn_sel_wide.spv")),
+    ("attn_sel_cm", include_bytes!("spv/attn_sel_cm.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
@@ -128,6 +129,8 @@ thread_local! {
 pub fn idx_score_cm_runs() -> u64 { IDX_SCORE_CM_RUNS.with(|c| c.get()) }
 /// Whether `idx_score_cm` was refused once.
 static CM_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether `attn_sel_cm` was refused once.
+static ATTN_CM_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The kernels that use `double` (RoPE angles, quantizer reciprocals), built again with `-DNO_FP64` by `tools/gen_spirv.sh`:
 /// float-float arithmetic and `fdiv`, no Float64 capability. A device without shaderFloat64 (Intel Arc) runs these.
@@ -2104,6 +2107,15 @@ impl Backend for Vk {
         if nkv == 1 && per > 8 {
             ensure!(per % 8 == 0 && per <= 32 && hd % 32 == 0 && hd <= 256 && self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0,
                 "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd} (or a non-f16 cache)");
+            // NemoChonk's 16 heads of 256 on cooperative matrices (`attn_sel_cm`: f16 Q and softmax weights, f32 sums;
+            // 4e-4 relative to attn_sel_wide on a real layer). A device or driver that refuses the kernel keeps
+            // attn_sel_wide (said once).
+            if nh == 16 && hd == 256 && self.0.coop && self.0.vote && !ATTN_CM_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+                match self.run("attn_sel_cm", &[], [nt, 1, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(ns as u32), &scale]) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => if !ATTN_CM_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) { crate::say!("warning: vulkan: attn_sel_cm refused ({e}); attention over key lists in f32"); },
+                }
+            }
             return self.run("attn_sel_wide", &[0, (nh / 8) as u32, (hd / 32) as u32], [nt, 1, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(nh as u32), &(ns as u32), &scale]);
         }
         ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && (1..=8).contains(&per), "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
