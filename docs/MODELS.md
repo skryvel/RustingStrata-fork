@@ -245,14 +245,21 @@ How it runs on the GPU:
   to read them, and their pages leave the page cache, so before a later run without
   `--arena`, `cat` the file to `/dev/null`. Experts that do not fit keep the old path. With a transfer queue the copies to the card
   run at the same time as the compute, so the prompt runs faster; RADV offers it with
-  `RADV_EXPERIMENTAL=transfer_queue` or the driconf option `radv_enable_transfer_queue=true`. On CUDA, HIP and a Vulkan
+  `RADV_EXPERIMENTAL=transfer_queue` or the driconf option `radv_enable_transfer_queue=true`. MXFP4 experts run on
+  8-bit float cooperative matrices where the device has E4M3 x E5M2 ones (VK_EXT_shader_float8; RDNA4 on RADV):
+  each chunk row is rounded to two E4M3 parts (hi and what its rounding left, relative error about 1e-3 against the
+  host, the int8 GEMM's 7e-3), the weights are widened to E5M2 with their block scales folded in, and the squared
+  ReLU runs in the up GEMM's epilogue; elsewhere the int8 GEMM. The kernel's
+  tile shapes (256-row tiles for an expert with at least 512 rows), waves a workgroup and K step were tuned on
+  gfx1201 (RDNA4); other devices with these cooperative
+  matrices run it untuned. On CUDA, HIP and a Vulkan
   device without such a heap `--arena` reads the whole file into RAM as for every model. A stage that should run on the GPU
   and cannot (a matrix not in VRAM, a shape the kernels refuse) runs on the CPU, with one warning per stage (recurrent
   layers, attention, MoE input, routed experts). The prompt-chunk kernels exist on Vulkan only. The ones added for
   this path need no more than 32 KB of shared memory; the int8 GEMMs of quantized weights need 40 KB (16-wide
   cooperative matrices) or 48 KB (32-wide): the routed experts, and in a quantized file such as Q4_K_M also the
-  recurrent projections, the shared expert and the latent projection. On a device with 32 KB the routed experts run on
-  the CPU (tested); the other stages were not tried there.
+  recurrent projections, the shared expert and the latent projection; the 8-bit float expert GEMM 52 KB. On a device
+  with 32 KB the routed experts run on the CPU (tested); the other stages were not tried there.
 - With `--vram-margin`, Vulkan keeps a reserve free beyond the weight budget for this path's buffers: 512 MiB, 220 KiB
   per token of the prompt chunk and 15 KiB per token of `--ctx` (without `--ctx`, of at most 65536 tokens), about
   2.3 GiB at the default chunk and 65536 tokens. CUDA and HIP keep none.

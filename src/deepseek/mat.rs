@@ -1836,24 +1836,35 @@ pub(crate) mod dev {
                     }
                 }
             }
+            let ((ut, ur, uc), (dt, dr, dc)) = (shape(&ups[0]), shape(&downs[0]));
+            // MXFP4 experts on 8-bit float cooperative matrices (`moe_f8`) where the device has them, the rows as two
+            // E4M3 parts (hi + lo); elsewhere the int8 GEMM (`gemm`).
+            let f8 = ut == GgmlType::MXFP4 && dt == GgmlType::MXFP4 && uc % 64 == 0 && dc % 64 == 0 && ur % 8 == 0 && dr % 8 == 0
+                && p.be.moe_f8_ok();
             // Device tables: per unit its up tiles, then its down tiles [weights, first pair | pairs << 32] (pairs counted
             // from the unit's first); per pair its token; per unit and (token, slot) the router weight and the pair in the
-            // unit (weight 0: another unit's).
-            let (mut tiles, mut xrow, mut meta) = (vec![], vec![], vec![]);  // meta: first up tile, tiles a side, first pair, pairs
+            // unit (weight 0: another unit's). With `moe_f8` an expert of at least 512 pairs takes tiles of 256 rows
+            // while 256 are left (its weights decoded once for twice the rows), at the front of each side.
+            let big = |n: usize| if f8 && n >= 512 { n / 256 * 256 } else { 0 };
+            let (mut tiles, mut xrow, mut meta) = (vec![], vec![], vec![]);  // meta: first up tile, tiles a side, first pair, pairs, 256-row tiles a side
             for &(a, b) in &units {
                 let t0 = tiles.len() / 2;
                 for side in 0..2 {
-                    let mut m0 = 0;
-                    for &i in &order[a..b] {
-                        let ps = its[i].1;
-                        for at in (0..ps.len()).step_by(GEMM_BM) {
-                            tiles.extend([at_of[2 * i + side], (m0 + at) as u64 | (GEMM_BM.min(ps.len() - at) as u64) << 32]);
+                    for wide in [true, false] {
+                        let mut m0 = 0;
+                        for &i in &order[a..b] {
+                            let (ps, nb) = (its[i].1.len(), big(its[i].1.len()));
+                            let (r, bm) = if wide { (0..nb, 256) } else { (nb..ps, GEMM_BM) };
+                            for at in r.step_by(bm) {
+                                tiles.extend([at_of[2 * i + side], (m0 + at) as u64 | (bm.min(ps - at) as u64) << 32]);
+                            }
+                            m0 += ps;
                         }
-                        m0 += ps.len();
                     }
                 }
                 let pn: usize = order[a..b].iter().map(|&i| its[i].1.len()).sum();
-                meta.push((t0, (tiles.len() / 2 - t0) / 2, xrow.len(), pn));
+                let nb: usize = order[a..b].iter().map(|&i| big(its[i].1.len()) / 256).sum();
+                meta.push((t0, (tiles.len() / 2 - t0) / 2, xrow.len(), pn, nb));
                 for &i in &order[a..b] { xrow.extend(its[i].1.iter().map(|&(t, ..)| t as i32)); }
             }
             let (ints, nu, np) = (2 * tiles.len(), units.len(), xrow.len());
@@ -1870,8 +1881,11 @@ pub(crate) mod dev {
             }
             let maxp = meta.iter().map(|m| m.3).max().unwrap_or(0);
             // The part's scratch: the tables, then the sums (zeroed; none when they go to `out`), a unit's activation
-            // rows and its down rows.
-            let (sb, o) = sections(p, &[4 * (ints + np + 2 * nu * nt * k), if out.is_some() { 0 } else { 4 * nt * nl }, 4 * maxp * nf, 4 * maxp * nl])?;
+            // rows (halves for `moe_f8`) and its down rows; for `moe_f8` also the E4M3 rows of x and of a unit's
+            // activations (two E4M3 parts a row), and their scales.
+            let q8 = |n: usize| if f8 { n } else { 0 };
+            let (sb, o) = sections(p, &[4 * (ints + np + 2 * nu * nt * k), if out.is_some() { 0 } else { 4 * nt * nl }, (if f8 { 2 } else { 4 }) * maxp * nf, 4 * maxp * nl,
+                q8(2 * maxp * uc), q8(4 * maxp), q8(2 * maxp * nf), q8(4 * maxp)])?;
             let xb = match x { Rows::Host(x) if x.len() > p.x.len() / 4 => Some(p.be.alloc(4 * x.len()).ok()?), _ => None };
             let xa = match x { Rows::Host(_) => xb.as_ref().unwrap_or(&p.x).addr(), Rows::Dev { addr, .. } => addr };
             let (ia, ya) = (|i: usize| sb.addr() + 4 * i as u64, |i: usize| sb.addr() + o[i] as u64);
@@ -1885,13 +1899,23 @@ pub(crate) mod dev {
             // The sums start at zero, cleared on the device rather than uploaded.
             p.be.memset(&Buf::new(sum, 4 * nt * nl, out.cloned().unwrap_or_else(|| sb.clone()))).ok()?;
             let t1 = std::time::Instant::now();
-            let ((ut, ur, uc), (dt, dr, dc)) = (shape(&ups[0]), shape(&downs[0]));
             let run = |u: usize| -> Option<()> {
-                let (t0, nn, p0, pn) = meta[u];
+                let (t0, nn, p0, pn, nb) = meta[u];
                 if nn == 0 { return Some(()); }
-                p.be.gemm(ut, ur, uc, ia(4 * t0), nn, xa, uc, nt, ia(ints + p0), ya(2), nf, 0).ok()?;
-                p.be.relu_sqr(ya(2), pn * nf, lim).ok()?;
-                p.be.gemm(dt, dr, dc, ia(4 * (t0 + nn)), nn, ya(2), nf, pn, 0, ya(3), nl, 0).ok()?;
+                if f8 {
+                    // The unit's x rows in pair order to E4M3, the ups with the squared ReLU in their epilogue (halves),
+                    // its rows to E4M3, the downs; the 256-row tiles first, then the others.
+                    p.be.quant_f8(xa, uc, false, ia(ints + p0), uc, pn, ya(4), 2 * uc, ya(5)).ok()?;
+                    p.be.moe_f8(ia(4 * t0), nb, true, ur, uc, ya(4), 2 * uc, ya(5), 0, ya(2), nf, Some(lim)).ok()?;
+                    p.be.moe_f8(ia(4 * (t0 + nb)), nn - nb, false, ur, uc, ya(4), 2 * uc, ya(5), 0, ya(2), nf, Some(lim)).ok()?;
+                    p.be.quant_f8(ya(2), nf, true, 0, nf, pn, ya(6), 2 * nf, ya(7)).ok()?;
+                    p.be.moe_f8(ia(4 * (t0 + nn)), nb, true, dr, dc, ya(6), 2 * nf, ya(7), 0, ya(3), nl, None).ok()?;
+                    p.be.moe_f8(ia(4 * (t0 + nn + nb)), nn - nb, false, dr, dc, ya(6), 2 * nf, ya(7), 0, ya(3), nl, None).ok()?;
+                } else {
+                    p.be.gemm(ut, ur, uc, ia(4 * t0), nn, xa, uc, nt, ia(ints + p0), ya(2), nf, 0).ok()?;
+                    p.be.relu_sqr(ya(2), pn * nf, lim).ok()?;
+                    p.be.gemm(dt, dr, dc, ia(4 * (t0 + nn)), nn, ya(2), nf, pn, 0, ya(3), nl, 0).ok()?;
+                }
                 let w0 = ints + np + u * nt * k;
                 p.be.moe_combine_seq(sum, ya(3), ia(w0), ia(w0 + nu * nt * k), k, 0, 0, nl, nt).ok()
             };

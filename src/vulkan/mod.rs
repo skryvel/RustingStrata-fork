@@ -115,6 +115,9 @@ const SPV: &[(&str, &[u8])] = &[
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
+    ("quant_f8", include_bytes!("spv/quant_f8.spv")),
+    ("moe_f8", include_bytes!("spv/moe_f8.spv")),
+    ("moe_f8_256", include_bytes!("spv/moe_f8_256.spv")),
 ];
 
 thread_local! {
@@ -287,6 +290,8 @@ struct Inner {
     dp_tile: bool,
     /// Int8 cooperative matrix K-dimension (`32` for NVIDIA `16x16x32`, `16` for AMD RDNA3/3.5 `16x16x16`, `0` = off).
     coop_i8: u32,
+    /// VK_EXT_shader_float8 with 16 x 16 x 16 E4M3 x E5M2 / f32 cooperative matrices is enabled (`moe_f8`).
+    coop_f8: bool,
     /// Without int8 cooperative matrices, GEMMs of quantized weights run as gemmi_dp (int8 dot products), else as
     /// gemm_f_dp (`gemm_raw`): false without hardware int8 dot products, except on RADV.
     dp4: bool,
@@ -534,6 +539,20 @@ fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> 
     (!missing.is_empty()).then(|| format!("missing {}", missing.join(", ")))
 }
 
+/// `VkPhysicalDeviceShaderFloat8FeaturesEXT` (VK_EXT_shader_float8), newer than the headers of ash 0.38.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Float8Features { s_type: vk::StructureType, p_next: *mut std::ffi::c_void, shader_float8: vk::Bool32, shader_float8_cooperative_matrix: vk::Bool32 }
+impl Default for Float8Features {
+    fn default() -> Self { Float8Features { s_type: vk::StructureType::from_raw(F8_FEATURES), p_next: std::ptr::null_mut(), shader_float8: 0, shader_float8_cooperative_matrix: 0 } }
+}
+// SAFETY: laid out as the Vulkan struct, which extends VkPhysicalDeviceFeatures2 (and so VkDeviceCreateInfo).
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Float8Features {}
+/// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT`, `VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT` and `_E5M2_EXT`.
+const F8_FEATURES: i32 = 1000567000;
+const F8_E4M3: i32 = 1000491002;
+const F8_E5M2: i32 = 1000491003;
+
 /// Feature chain for querying (all false) or enabling (filled by the caller).
 fn features<'a>(f11: &'a mut vk::PhysicalDeviceVulkan11Features<'static>, f12: &'a mut vk::PhysicalDeviceVulkan12Features<'static>,
                 f13: &'a mut vk::PhysicalDeviceVulkan13Features<'static>) -> vk::PhysicalDeviceFeatures2<'a> {
@@ -601,6 +620,15 @@ impl Vk {
             else if shape(32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 32 }
             else if shape(16, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 16 }
             else { 0 };
+        // E4M3 x E5M2 products summed in f32 (VK_EXT_shader_float8, RDNA4 on RADV): the routed experts' GEMMs (`moe_f8`).
+        let (e4m3, e5m2) = (vk::ComponentTypeKHR::from_raw(F8_E4M3), vk::ComponentTypeKHR::from_raw(F8_E5M2));
+        let mut f8f = Float8Features { s_type: vk::StructureType::from_raw(F8_FEATURES), ..Default::default() };
+        let coop_f8 = coop && has(c"VK_EXT_shader_float8") && props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (16, 16, 16)
+            && c.scope == vk::ScopeKHR::SUBGROUP && c.a_type == e4m3 && c.b_type == e5m2 && c.c_type == vk::ComponentTypeKHR::FLOAT32
+            && c.result_type == vk::ComponentTypeKHR::FLOAT32) && {
+            unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f8f)) };
+            f8f.shader_float8 == vk::TRUE && f8f.shader_float8_cooperative_matrix == vk::TRUE
+        };
         // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
         // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
         // proprietary driver does that so slowly that its float GEMM is 11x faster there (issue #133: prefill 30 vs
@@ -638,6 +666,8 @@ impl Vk {
         let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_shared_memory_size >= 32 << 10
             && std::env::var_os("STRATA_VK_DP_OLD").is_none();
         if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
+        if coop_f8 { exts.push(c"VK_EXT_shader_float8".as_ptr()) }
+        let mut f8f = Float8Features { s_type: vk::StructureType::from_raw(F8_FEATURES), shader_float8: vk::TRUE, shader_float8_cooperative_matrix: vk::TRUE, ..Default::default() };
         let mut fdc = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default();
         let amd_coherent = has(ash::amd::device_coherent_memory::NAME) && {
             unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut fdc)) };
@@ -668,6 +698,7 @@ impl Vk {
         f.features.shader_int64 = vk::TRUE;
         f.features.shader_float64 = if fp64 { vk::TRUE } else { vk::FALSE };
         if coop { f = f.push_next(&mut fcoop) }
+        if coop_f8 { f = f.push_next(&mut f8f) }
         if stats { f = f.push_next(&mut fstats) }
         if amd_coherent { f = f.push_next(&mut fdc) }
         if cond { f = f.push_next(&mut fcr) }
@@ -741,7 +772,7 @@ impl Vk {
         let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, sel1024, vote, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, sel1024, vote, dp_tile, coop_i8, coop_f8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -779,8 +810,8 @@ impl Vk {
         let amd = if v.0.amd_plain || v.0.amd_coherent { format!(", device-coherent memory {}", yn(v.0.amd_coherent)) } else { String::new() };
         let i8_s = match v.0.coop_i8 { 32 => "yes (16x16x32)", 16 => "yes (16x16x16)", _ => "no" };
         let igpu_s = if v.0.igpu { ", iGPU unified" } else { "" };
-        crate::detail!("vulkan: {name} ({} {}){amd}{igpu_s}, cooperative matrix f16 {} int8 {i8_s}, int8 dot product {}, conditional rendering {}, maxComputeSharedMemorySize {}",
-            s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
+        crate::detail!("vulkan: {name} ({} {}){amd}{igpu_s}, cooperative matrix f16 {} int8 {i8_s} e4m3 x e5m2 {}, int8 dot product {}, conditional rendering {}, maxComputeSharedMemorySize {}",
+            s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.coop_f8), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
         if !v.0.coop { crate::detail!("vulkan: prefill attention: {} (no cooperative matrices)", if v.0.dp_tile { "tiled" } else { "per-query" }); }
         Ok(v)
     }
@@ -1845,6 +1876,22 @@ impl Backend for Vk {
         const STEP: usize = 65535 * 256;
         for at in (0..n).step_by(STEP) { self.run("relu_sqr", &[], [(n - at).min(STEP).div_ceil(256), 1, 1], &[&(x + 4 * at as u64), &((n - at).min(STEP) as u32), &lim])?; }
         Ok(())
+    }
+    // The `moe_f8` variant with tiles of 256 rows sets the shared memory asked of the device.
+    fn moe_f8_ok(&self) -> bool {
+        self.0.coop_f8 && spv_smem::shared_bytes("moe_f8_256", &[], 0).is_ok_and(|b| b <= self.0.smem_limit)
+    }
+    fn quant_f8(&self, x: u64, xs: usize, f16: bool, idx: u64, cols: usize, n: usize, q: u64, qs: usize, s: u64) -> anyhow::Result<()> {
+        ensure!(self.0.coop_f8 && cols % 4 == 0 && xs % 4 == 0 && qs % 4 == 0 && qs >= 2 * cols && n <= 65535, "quant_f8: {n} rows of {cols}");
+        if n == 0 { return Ok(()); }
+        self.run("quant_f8", &[], [n, 1, 1], &[&x, &q, &s, &idx, &(cols as u32), &(xs as u32), &((qs / 4) as u32), &(f16 as u32)])
+    }
+    fn moe_f8(&self, tiles: u64, n_tiles: usize, big: bool, rows: usize, cols: usize, x: u64, xs: usize, s: u64, xrow: u64, y: u64, ys: usize, lim: Option<f32>) -> anyhow::Result<()> {
+        ensure!(self.moe_f8_ok() && cols % 64 == 0 && xs % 16 == 0 && xs >= 2 * cols && rows % 8 == 0 && ys % 8 == 0 && n_tiles <= 65535, "moe_f8: {rows} x {cols}, {n_tiles} tiles");
+        if n_tiles == 0 { return Ok(()); }
+        let (act, lim) = (lim.is_some() as u32, lim.unwrap_or(0.0));
+        let args: [&dyn Arg; 11] = [&tiles, &x, &s, &xrow, &y, &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &act, &lim];
+        self.run(if big { "moe_f8_256" } else { "moe_f8" }, &[], [rows.div_ceil(128), n_tiles, 1], &args)
     }
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])

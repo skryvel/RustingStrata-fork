@@ -533,6 +533,26 @@ pub trait Backend: Send {
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
+    /// Whether `quant_f8` and `moe_f8` run (E4M3 x E5M2 cooperative matrices).
+    fn moe_f8_ok(&self) -> bool { false }
+    /// `n` rows of `cols` floats (or halves, `f16`) to E4M3 rows (row r at q + qs r bytes): output row r from input row
+    /// idx[r] (idx 0: r) at x + xs idx[r] values, scaled by a power of two that brings its largest |value| into
+    /// [128, 256); s[r] gets the factor that undoes it. What the rounding left, rounded to E4M3 too, goes `cols`
+    /// bytes further on in the row (qs at least 2 cols). `cols` and `xs` multiples of 4.
+    #[allow(clippy::too_many_arguments)]
+    fn quant_f8(&self, _x: u64, _xs: usize, _f16: bool, _idx: u64, _cols: usize, _n: usize, _q: u64, _qs: usize, _s: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: quant_f8 not implemented", self.name())
+    }
+    /// The routed experts' GEMM on 8-bit float cooperative matrices over a tile list as `gemm`'s (tiles of up to 128
+    /// rows, or 256 with `big`): MXFP4 weights (`rows` x
+    /// `cols`, cols a multiple of 64) times `quant_f8` rows (x, `xs` bytes apart, scales s; tile row r reads row
+    /// xrow[first + r], or first + r for xrow 0; both parts of the rows multiplied in) into rows of y (`ys`
+    /// values apart, rows and ys multiples of 8): floats, or with `lim` Some the squared ReLU of `relu_sqr` applied and
+    /// stored as halves.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_f8(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize, _lim: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_f8 not implemented", self.name())
+    }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).
