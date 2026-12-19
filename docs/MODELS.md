@@ -222,12 +222,13 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 How it runs on the GPU:
 
 - A prompt chunk (48 tokens or more, 4096 by default) runs on the GPU with its three streams and activations kept on
-  the device between stages; per layer the router logits and the attention projections come back, for the expert
-  choice and the attention's cache rows on the host, and the latent of a MoE layer whose rarely used experts run on
+  the device between stages; per layer the router logits and the attention's key, value and indexer projections come
+  back, for the expert choice and the attention's cache rows on the host, and the latent of a MoE layer whose rarely used experts run on
   the CPU. A recurrent layer is one device chain: the six projections, the conv, the delta-net scan over the chunk and the output
   projection, with the state staying on the GPU. The attention of a chunk runs on the GPU: while the context is within
   the indexer's `top_k` (2048 keys) as plain causal attention over all keys; beyond it the indexer scores, the top keys
-  and the attention over them all come from the GPU, and only the attention output comes back. The keys are picked
+  and the attention over them all come from the GPU, and the queries and the attention output stay on the card for
+  the output projection (within `top_k` the queries come back and the output goes up). The keys are picked
   with the CPU path's order and tie-break (the GPU sums the scores in its own order, so they can differ in the last
   bits). On Vulkan devices with cooperative matrices the scores are computed on them from the f16 keys and each query
   split into two f16 halves, about as close to the CPU's as the f32 kernel's. Past `top_k` the
@@ -286,8 +287,6 @@ How it runs on the GPU:
 | `STRATA_NEMO_CPUMIN` | `24` | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all |
 | `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
 | `STRATA_NEMO_NOGPUATT` | unset | `1` runs the attention of a prompt chunk on the CPU, the indexer's included |
-| `STRATA_NEMO_NOGPUSEL` | unset | `1` picks the indexer's top keys of a prompt chunk on the CPU from scores read back (for comparisons) |
-| `STRATA_NEMO_IDXSCORE` | unset | `f32` scores the indexer keys of a prompt chunk with the f32 kernel instead of cooperative matrices (for comparisons) |
 
 Speed of the Q4_K_M file on an RX 9070 XT (16 GB), Vulkan, `--vram-margin 2048`, 64 tokens generated, mean of two runs,
 with a 1024-token chunk whose experts ran in groups:

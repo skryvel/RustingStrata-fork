@@ -2122,10 +2122,8 @@ impl Backend for Vk {
         // (its largest |value| into [2^14, 2^15), undone exactly), then each value goes in as hi = f16(q) plus
         // lo = f16(q - hi), so a product with a key misses only q - hi - lo: at most 2^-22 |q|, or 2^-40 of the
         // vector's largest |value| where lo is a subnormal half (the f32 path: 2^-24 |q k| a product). The sums run
-        // in another order than here. `STRATA_NEMO_IDXSCORE=f32` keeps `idx_score`, as does
-        // a device or driver that refuses the kernel (said once).
-        if nt >= 16 && nt <= nk && nk <= 256 * 65535 && nt * nk < 1 << 32 && nh == 4 && hd == 128 && self.0.coop && self.0.vote
-            && std::env::var_os("STRATA_NEMO_IDXSCORE").is_none_or(|v| v != "f32") {
+        // in another order than here. A device or driver that refuses the kernel keeps `idx_score` (said once).
+        if nt >= 16 && nt <= nk && nk <= 256 * 65535 && nt * nk < 1 << 32 && nh == 4 && hd == 128 && self.0.coop && self.0.vote {
             let cm = || -> anyhow::Result<()> {
                 for r0 in (0..nt).step_by(64) {
                     let rows = (nt - r0).min(64);

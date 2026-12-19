@@ -145,6 +145,12 @@ pub fn dev_chunk_fallbacks() -> Vec<&'static str> {
 /// The prompt chunks that ran on the card (`forward_chunk_dev`) so far in this process.
 pub fn dev_chunks() -> usize { DEV_CHUNKS.load(std::sync::atomic::Ordering::Relaxed) }
 
+static DEV_ATT_KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The attention layers of on-card prompt chunks whose queries and output stayed on the card (`idx_attn_rows_dev`)
+/// so far in this process.
+pub fn dev_attn_kept() -> usize { DEV_ATT_KEPT.load(std::sync::atomic::Ordering::Relaxed) }
+
 /// A small tensor as f32 values, read from the host map (a GPU copy of it would never be used).
 fn vec_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let m = Mat::load_host(g, name)?;
@@ -299,10 +305,11 @@ fn proj(ms: &[&Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
     proj_x(&ms.iter().map(|m| (*m, xs)).collect::<Vec<_>>())
 }
 
-/// The blocks of an on-card chunk's attention projections (`ChunkDev::att`), floats a token: q, k, v, indexer key,
-/// indexer query, indexer weights.
-fn att_widths(cfg: &NemoConfig) -> [usize; 6] {
-    [cfg.n_head * cfg.head_dim, cfg.head_dim, cfg.head_dim, cfg.idx_dim, cfg.idx_heads * cfg.idx_dim, cfg.idx_heads]
+/// The blocks of an on-card chunk's attention rows (`ChunkDev::att`), floats a token: q, k, v, indexer key, indexer
+/// query, indexer weights (the projections), then the attention's output, which the output projection reads.
+fn att_widths(cfg: &NemoConfig) -> [usize; 7] {
+    let q = cfg.n_head * cfg.head_dim;
+    [q, cfg.head_dim, cfg.head_dim, cfg.idx_dim, cfg.idx_heads * cfg.idx_dim, cfg.idx_heads, q]
 }
 
 fn round_f16(x: &[f32]) -> impl Iterator<Item = f32> + '_ { x.iter().map(|&v| f16::from_f32(v).to_f32()) }
@@ -964,21 +971,26 @@ impl<'a> NemoModel<'a> {
     }
 
     /// Attention layer `il` of an on-card chunk: its block input in `c.cur`, its output into `c.upd`. The projections run
-    /// on the card and come back in one readback (the cache rows, the indexer and the attention keep the host path's
-    /// order and rounding: `kv_extend`, `attention_core`); the attention's output goes up once for the output
-    /// projection. False (nothing queued) when a matrix is not in VRAM.
+    /// on the card; the cache rows and the indexer's inputs come back in one readback (the cache rows keep the host
+    /// path's order and rounding: `kv_extend`). Past `idx_top_k` keys with the key selection on the card
+    /// (`gpu_select`), the queries stay there and the attention writes its output where the output projection reads it
+    /// (`idx_attn_rows_dev`); otherwise, or when that refuses, the queries come back as well, the host path runs the
+    /// attention (`attention_core`) and its output goes up once. False (nothing queued) when a matrix is not in VRAM.
     fn attention_chunk_dev(&self, il: usize, nd: &super::dev::NemoDev, c: &super::dev::ChunkDev, p0: usize, nt: usize, kv: &mut Kv) -> bool {
         use crate::deepseek::mat::dev::{self, STAGED};
         let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. } = &self.layers[il].mixer else { unreachable!() };
         let cfg = &self.cfg;
         let (n, nh, hd) = (cfg.n_embd, cfg.n_head, cfg.head_dim);
         let sel_on = p0 + nt > cfg.idx_top_k;
+        let q_on_card = sel_on && self.gpu_attention(nt) && self.gpu_select();
         let lock = || dev::get().unwrap().lock().unwrap();
         let Some(dkv) = nd.layers[il].kv.as_ref() else { return false };
         let widths = att_widths(cfg);
-        let mut at = [0usize; 7];
-        for i in 0..6 { at[i + 1] = at[i] + widths[i] * nt; }
+        let mut at = [0usize; 8];
+        for i in 0..7 { at[i + 1] = at[i] + widths[i] * nt; }
         let addr = |i: usize| c.att.addr() + 4 * at[i] as u64;
+        // The blocks read back: from k on (q too when the host runs the attention), up to the indexer's when it runs.
+        let from = if q_on_card { at[1] } else { 0 };
         let all = [*q, *k, *v, *idx_k, *idx_q, *idx_w, *o];
         let mut tp = std::time::Instant::now();
         let host = {
@@ -995,25 +1007,46 @@ impl<'a> NemoModel<'a> {
                     p.be.gemm_dense(&ts[5], nt, c.cur.addr(), n, addr(5), widths[5], 0).ok()?;
                 }
                 crate::deepseek::mat::TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                p.be.get::<f32>(&c.att, 0, if sel_on { at[6] } else { at[4] }).ok()
+                p.be.get::<f32>(&c.att, from, if sel_on { at[6] } else { at[4] } - from).ok()
             };
             let r = run();
             drop(owned);
             match r { Some(v) => v, None => return false }
         };
         attc(0, &mut tp, false);
-        let blk = |i: usize| &host[at[i]..at[i + 1]];
+        let blk = |i: usize| &host[at[i] - from..at[i + 1] - from];
         self.kv_extend(il, kv, blk(1), blk(2), blk(3), nt);
         attc(1, &mut tp, false);
         let (iq, iw) = if sel_on { (blk(4), blk(5)) } else { (&[][..], &[][..]) };
-        let att = self.attention_core(il, blk(0), iq, iw, p0, kv, nt);
+        let mut kept = false;
+        if q_on_card {
+            let t_core = std::time::Instant::now();
+            let (ih, id) = (cfg.idx_heads, cfg.idx_dim);
+            let wscale = 1.0 / ((id * ih) as f32).sqrt();
+            let w: Vec<f32> = iw.iter().map(|x| x * wscale).collect();
+            kept = crate::deepseek::mat::idx_attn_rows_dev(self.card_key(il, 1), self.card_key(il, 0), p0, &kv.idx[..(p0 + nt) * id],
+                &kv.k, &kv.v, addr(0), addr(6), iq, &w, nh, hd, ih, id, cfg.idx_top_k).is_some();
+            if kept {
+                DEV_ATT_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ATT_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            } else { dev_fallback(4); }
+        }
+        if !kept {
+            let qb = if q_on_card {
+                let d = lock();
+                crate::deepseek::mat::TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                d.parts[0].be.get::<f32>(&c.att, 0, at[1]).expect("nemochonk: chunk queries readback")
+            } else { blk(0).to_vec() };
+            // The card refused the key selection just now: the host picks (`attention_core` without it).
+            let att = self.attention_core(il, &qb, iq, iw, p0, kv, nt, !q_on_card);
+            lock().parts[0].be.put(&att, &c.att, at[6]).expect("nemochonk: chunk attention output");
+        }
         attc(3, &mut tp, false);
         {
             let d = lock();
             let p = &d.parts[0];
-            p.be.put(&att, &c.att, 0).expect("nemochonk: chunk attention output");
             let (owned, ts) = d.tensors(p, &[&[*o][..]]).expect("nemochonk: output projection");
-            p.be.gemm_dense(&ts[0], nt, c.att.addr(), nh * hd, c.upd.addr(), n, 0).expect("nemochonk: chunk output projection");
+            p.be.gemm_dense(&ts[0], nt, addr(6), nh * hd, c.upd.addr(), n, 0).expect("nemochonk: chunk output projection");
             drop(owned);
         }
         attc(4, &mut tp, true);
@@ -1196,26 +1229,28 @@ impl<'a> NemoModel<'a> {
             && crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "vulkan")
     }
 
+    /// Whether `gpu_attention` picks the keys on the card too (`idx_attn_rows`): with an f16 K/V cache.
+    fn gpu_select(&self) -> bool {
+        crate::cuda::kv_k_mode() == 0 && crate::cuda::kv_v_mode() == 0
+    }
+
     /// The indexer and the attention of a prompt chunk on the GPU, the chunk's K/V rows already in `kv`. A query that
     /// sees at most `idx_top_k` keys attends all of them; for the others the indexer scores come from the GPU
     /// (`idx_score`, in blocks of queries that keep the scores under 128 MB) and the top keys are picked with the
     /// CPU path's order and tie-break (the higher score, then the lower position): on the card by `idx_select`
-    /// (`idx_attn_rows`, no readback of the scores), or here under `STRATA_NEMO_NOGPUSEL` or when that refuses. The GPU sums the scores in its own
+    /// (`idx_attn_rows`, no readback of the scores), or here when that refuses. The GPU sums the scores in its own
     /// order, so they can differ from the CPU path's in the last bits and a near tie at the top-k border can pick
     /// another key. The attention over the picked keys runs on the GPU
     /// (`attn_sel_rows`). The K, V and indexer rows stay on the card between chunks under `card_key`. Returns
     /// [token][head][hd]; None (the CPU runs it) without the kernels.
-    fn attention_prompt(&self, il: usize, qp: &[f32], iq: &[f32], iw: &[f32], p0: usize, kv: &Kv) -> Option<Vec<f32>> {
+    fn attention_prompt(&self, il: usize, qp: &[f32], iq: &[f32], iw: &[f32], p0: usize, kv: &Kv, try_sel: bool) -> Option<Vec<f32>> {
         let cfg = &self.cfg;
         let (nh, hd, ih, id, top) = (cfg.n_head, cfg.head_dim, cfg.idx_heads, cfg.idx_dim, cfg.idx_top_k);
         let nt = qp.len() / (nh * hd);
-        // The scores, the pick and the attention all on the card (`idx_attn_rows`), unless `STRATA_NEMO_NOGPUSEL` is
-        // set, the K/V cache is not f16 (`--kv`: that path reads f16 rows only, so the host picks, without a warning)
-        // or a kernel refuses; the pick there is this one's on the same scores. `STRATA_NEMO_NOGPUSEL` alone keeps
-        // the cooperative-matrix scores (Vulkan's `idx_score`); the path before both needs `STRATA_NEMO_IDXSCORE=f32`
-        // as well.
-        let f16_kv = crate::cuda::kv_k_mode() == 0 && crate::cuda::kv_v_mode() == 0;
-        if f16_kv && std::env::var_os("STRATA_NEMO_NOGPUSEL").is_none() {
+        // The scores, the pick and the attention all on the card (`idx_attn_rows`), unless the K/V cache is not f16
+        // (`--kv`: that path reads f16 rows only, so the host picks, without a warning) or a kernel refuses; the pick
+        // there is this one's on the same scores.
+        if try_sel && self.gpu_select() {
             let wscale = 1.0 / ((id * ih) as f32).sqrt();
             let w: Vec<f32> = iw.iter().map(|x| x * wscale).collect();
             if let Some(a) = crate::deepseek::mat::idx_attn_rows(self.card_key(il, 1), self.card_key(il, 0), p0, &kv.idx[..(p0 + nt) * id],
@@ -1384,7 +1419,7 @@ impl<'a> NemoModel<'a> {
             let normed: Vec<Vec<f32>> = curs.iter().map(|c| { let mut y = vec![0f32; c.len()]; layer_norm(c, &q_norm.0, &q_norm.1, cfg.norm_eps, &mut y); y }).collect();
             (matvec_rows(idx_q, &rows_of(&normed)), matvec_rows(idx_w, &xs))
         } else { (vec![], vec![]) };
-        let att = self.attention_core(il, &qp, &iq, &iw, p0, kv, nt);
+        let att = self.attention_core(il, &qp, &iq, &iw, p0, kv, nt, true);
         let y = matvec_rows(o, &att.chunks_exact(nh * hd).collect::<Vec<_>>());
         y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
     }
@@ -1404,10 +1439,10 @@ impl<'a> NemoModel<'a> {
     }
 
     /// The attention of a chunk of `nt` queries `qp` at `p0` over the cache `kv` (the chunk's rows in it), the indexer
-    /// queries `iq` and weights `iw` given when some query sees more than `idx_top_k` keys. Returns [token][head][hd]
-    /// before the output projection.
+    /// queries `iq` and weights `iw` given when some query sees more than `idx_top_k` keys; `try_sel` false skips the key
+    /// selection on the card (`attention_prompt`). Returns [token][head][hd] before the output projection.
     #[allow(clippy::too_many_arguments)]
-    fn attention_core(&self, il: usize, qp: &[f32], iq: &[f32], iw: &[f32], p0: usize, kv: &Kv, nt: usize) -> Vec<f32> {
+    fn attention_core(&self, il: usize, qp: &[f32], iq: &[f32], iw: &[f32], p0: usize, kv: &Kv, nt: usize, try_sel: bool) -> Vec<f32> {
         let cfg = &self.cfg;
         let (nh, hd) = (cfg.n_head, cfg.head_dim);
         let (ih, id) = (cfg.idx_heads, cfg.idx_dim);
@@ -1417,7 +1452,7 @@ impl<'a> NemoModel<'a> {
         let t_core = std::time::Instant::now();
         // Past `idx_top_k` keys: the indexer and the attention on the GPU, over the rows it keeps on the card.
         if sel_on && self.gpu_attention(nt) {
-            match self.attention_prompt(il, qp, iq, iw, p0, kv) {
+            match self.attention_prompt(il, qp, iq, iw, p0, kv, try_sel) {
                 Some(a) => {
                     ATT_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     return a;

@@ -227,7 +227,12 @@ fn gpu_prompt_path_matches_host() {
     // keeps the streams on the host: then none may).
     let chunks = rusting_strata::nemochonk::forward::dev_chunks();
     if std::env::var_os("STRATA_NEMO_NODEV").is_some() { assert_eq!(chunks, 0, "prompt chunks ran on the card under STRATA_NEMO_NODEV"); }
-    else { assert!(chunks >= 10, "only {chunks} prompt chunks ran on the card"); }
+    else {
+        assert!(chunks >= 10, "only {chunks} prompt chunks ran on the card");
+        // Past the top-k their attention layers kept the queries and the output on the card.
+        let kept = rusting_strata::nemochonk::forward::dev_attn_kept();
+        assert!(kept >= 2 * 9, "only {kept} attention layers of on-card chunks kept their queries on the card");
+    }
     let fell = rusting_strata::nemochonk::forward::dev_chunk_fallbacks();
     assert!(fell.is_empty(), "the on-card chunks ran {fell:?} through the host");
     const HOST: [&str; 4] = ["STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOFUSE", "STRATA_NEMO_NOCHUNKDEV"];
