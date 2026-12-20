@@ -118,7 +118,7 @@ pub struct NemoModel<'a> {
 }
 
 /// The prompt chunk when `STRATA_NEMO_CHUNK` is unset (a tensor dump takes the prompt whole).
-pub const DEFAULT_CHUNK: usize = 4096;
+pub const DEFAULT_CHUNK: usize = 8192;
 
 /// The largest prompt chunk the Vulkan reserve holds room for (`deepseek::mat::reserve_vulkan_for`). A larger one
 /// takes the room for its buffers from the expert cache the prompt borrows (`lend_begin`), or runs in halves.

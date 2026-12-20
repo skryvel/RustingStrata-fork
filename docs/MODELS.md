@@ -224,7 +224,7 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 
 How it runs on the GPU:
 
-- A prompt chunk (48 tokens or more, 4096 by default) runs on the GPU with its three streams and activations kept on
+- A prompt chunk (48 tokens or more, 8192 by default) runs on the GPU with its three streams and activations kept on
   the device between stages; per layer the attention's key, value and indexer projections come back for the
   attention's cache rows on the host, and the latent of a MoE layer whose rarely used experts run on the CPU. The
   router of a MoE layer reads the streams before the layer's mixer, so it runs first: its logits and the choice of
@@ -280,13 +280,13 @@ How it runs on the GPU:
   with 32 KB the routed experts run on the CPU (tested); the other stages were not tried there.
 - Vulkan keeps a reserve free beyond the weight budget (and `--vram-margin`) for this path's buffers: 1.25 GiB, 272 KiB
   per token of the prompt chunk up to 8192, and 13 KiB per token of `--ctx` (without `--ctx`, of at most 65536 tokens),
-  about 3.1 GiB at the default chunk and 65536 tokens, 4.2 GiB with `STRATA_NEMO_CHUNK=8192` or more. A chunk of more
+  about 4.2 GiB at the default chunk and 65536 tokens, 3.1 GiB with `STRATA_NEMO_CHUNK=4096`. A chunk of more
   than 8192 tokens takes the room for its buffers from the expert cache the prompt borrows, as Basalt's prompt path
   does: the lent slots that the staging does not take are freed for it. The room left counts the VRAM in use when the
   GPU opened, and the K/V rows a follow-up turn already holds, only once. Where the buffers and two layers' staging do
   not fit, or without the borrowed cache (no `--arena`), the chunks are halved down to 8192 tokens. Without
   `--vram-margin` the budget is the smaller of the free VRAM less this reserve and 80% of the free VRAM, which on a
-  16 GB card is the 80% at the default chunk. CUDA and HIP keep none.
+  16 GB card is the free VRAM less the reserve at the default chunk. CUDA and HIP keep none.
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no
   round trip. Each MoE layer reads its router and block input back once, the experts in VRAM run as one grouped call,
   and the others on the CPU at the same time. This path holds for contexts up to 2048 tokens (the indexer's `top_k`);
@@ -297,7 +297,7 @@ How it runs on the GPU:
 | Variable | Default | Effect |
 |---|---|---|
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
-| `STRATA_NEMO_CHUNK` | `4096` | Prompt chunk in tokens |
+| `STRATA_NEMO_CHUNK` | `8192` | Prompt chunk in tokens |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Chunks of at least this many tokens run their experts on the GPU |
 | `STRATA_NEMO_NOADMIT` | unset | `1` keeps the expert cache as filled first |
 | `STRATA_NEMO_NODEV` | unset | `1` keeps the streams and the attention on the host (the recurrent layers stay on the GPU) |
@@ -319,7 +319,7 @@ the recurrent layers and the attention of a chunk on the CPU, and a chunk of 256
 chunk, 2 s of its 4.5 s at the link's 12 GB/s on the test machine's PCIe 3.0 x16. The MXFP4 file
 (`bench --pp 512 --tg 256`, 3 runs, before the prompt chunk ran on the GPU) prefilled 55.7 tokens/s and decoded 17.0
 with the default budget (12.9 GB, 3056 expert slots); its BF16 projections are larger than the Q4_K_M file's. With
-the default 4096-token chunk, the attention past the top-k and the streamed experts on the GPU, the MXFP4 file
+a 4096-token chunk, the attention past the top-k and the streamed experts on the GPU, the MXFP4 file
 (`bench --pp 512,8192 --tg 64 --prompt-file`, a prose prompt, one run each, the build before and this one in turn,
 twice) prefills 512 tokens at 141.4 and 143.0 tokens/s, against 104.6 and 102.0 before, and 8192 tokens at 296.5 and
 302.6, against 113.1 and 112.0; decode after them stays within the runs' spread (14.9 and 14.7 after 512 tokens,
@@ -511,7 +511,7 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 
 | Name | What it does |
 |---|---|
-| `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano, default 4096 |
+| `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano, default 8192 |
 | `STRATA_NEMO_NOFP8` | `1` keeps NemoChonk Nano's FP8-grid BF16 matrices as BF16 (no MXFP8 repack at load) |
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |

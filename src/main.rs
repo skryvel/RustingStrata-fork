@@ -4655,7 +4655,9 @@ fn arch_default_chunk(arch: &str) -> Option<usize> {
 /// The chunk values to search for `arch`, and one line per value dropped or added with the reason; `None` when the
 /// engine reads no chunk.
 fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<String>)> {
-    let d = arch_default_chunk(arch)?;
+    // A default chunk larger than the context reads every prompt that fits in one chunk, as a chunk of the context
+    // does: that one stands for the default.
+    let d = arch_default_chunk(arch)?.min(s.ctx);
     let p = s.pp.iter().max().copied().unwrap_or(0);
     let mut dropped: Vec<(String, Vec<usize>)> = Vec::new();
     let mut added: Vec<String> = Vec::new();
@@ -4680,11 +4682,11 @@ fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<Stri
         }
     }
     // The engine's own default must be in the space; otherwise the baseline would be a point nobody searches.
-    if d <= s.ctx && !chunks.contains(&d) {
+    if !chunks.contains(&d) {
         chunks.push(d);
         added.push(format!("chunk {d} added: the engine default is the baseline"));
     }
-    if d <= s.ctx {
+    {
         // A chunk splits only the prompts longer than it: below the default it is searched only when a workload is at
         // least the default long, above it only when one is longer. Otherwise it ties the default on every workload
         // and wins on decode noise, then slows the long prompts nobody measured (#143: 1024 won on pp512 alone).
@@ -4835,14 +4837,16 @@ fn check_workload_ctx(s: &CalibSettings) -> anyhow::Result<()> {
 }
 
 /// The baseline must be what a user runs today without a calibration file: the engine's own chunk (4096 for the
-/// main engine, 256/512/1024 for Gemma 4/GLM/Hy4 and Kolibri, 256 for Inkling 2, none for DeepSeek), short 32, the physical
-/// core count (left to the engine's own default), and no drafts. Not the first point of the search space.
+/// main engine, 256/512/1024 for Gemma 4/GLM/Hy4 and Kolibri, 256 for Inkling 2, 8192 for NemoChonk, none for DeepSeek;
+/// cut to `--ctx` as `chunk_candidates` cuts it), short 32, the physical core count (left to the engine's own
+/// default), and no drafts. Not the first point of the search space.
 fn baseline_knobs(space: &[KnobSpec], arch: &str) -> Knobs {
     let mut k = Knobs::default();
     let default_chunk = arch_default_chunk(arch).unwrap_or(4096) as f64;
     for s in space {
         let v = match s.name.as_str() {
-            "chunk" => default_chunk,
+            // The largest searched chunk up to the default: `chunk_candidates` cut the default to the context.
+            "chunk" => s.values.iter().copied().filter(|&c| c <= default_chunk).fold(f64::NAN, f64::max),
             "short" => 32.0,
             "mtp" => 0.0,
             _ => s.values.first().copied().unwrap_or(0.0),
@@ -8454,6 +8458,7 @@ mod calibrate_cli_tests {
     #[test]
     fn the_baseline_chunk_is_each_engines_own_default() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
+        // NemoChonk's 8192 is cut to the default --ctx of 4096: a prompt that fits runs in one chunk either way.
         for (arch, want) in [("gemma4", 256), ("glm5-next", 512), ("hy_v4_flash", 1024), ("kolibri1", 1024), ("gigachat4", 1024),
                              ("inkling2_loop", 256), ("inkling2", 256), ("nemochonk", 4096), ("qwen35moe", 4096)] {
             let space = build_space(arch, &s, true);
@@ -8461,6 +8466,9 @@ mod calibrate_cli_tests {
             assert_eq!(base.i("chunk"), Some(want), "{arch}");
             assert!(space[0].values.contains(&(want as f64)), "{arch} baseline must be searchable");
         }
+        let mut long = CalibSettings::new(PathBuf::from("m.gguf"));
+        long.ctx = 16384;
+        assert_eq!(baseline_knobs(&build_space("nemochonk", &long, true), "nemochonk").i("chunk"), Some(8192));
         // DeepSeek prefills one token at a time: there is no chunk to search or write.
         assert!(build_space("deepseek41", &s, true).is_empty());
         assert_eq!(arch_default_chunk("deepseek41"), None);
@@ -8479,7 +8487,7 @@ mod calibrate_cli_tests {
     fn own_chunk_follows_each_forward_default_and_its_variable() {
         let unset = |_: &str| None;
         assert_eq!(["gemma4", "glm5-next", "deepseek41", "hy_v4_flash", "kolibri1", "gigachat4", "raon1", "inkling2_loop", "nemochonk"]
-            .map(|a| own_chunk_with(a, unset)), [256, 512, 512, 1024, 1024, 1024, 256, 2048, 4096]);
+            .map(|a| own_chunk_with(a, unset)), [256, 512, 512, 1024, 1024, 1024, 256, 2048, 8192]);
         // The variable each architecture reads, and only that one.
         let (gemma, glm, ds) = (|k: &str| (k == "STRATA_G4_CHUNK").then_some(128),
                                 |k: &str| (k == "STRATA_GLM_CHUNK").then_some(768),
