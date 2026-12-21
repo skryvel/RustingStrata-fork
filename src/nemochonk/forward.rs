@@ -1724,7 +1724,7 @@ impl<'a> NemoModel<'a> {
     /// queries `iq` and weights `iw` given when some query sees more than `idx_top_k` keys; `try_sel` false skips the key
     /// selection on the card (`attention_prompt`). Returns [token][head][hd] before the output projection.
     #[allow(clippy::too_many_arguments)]
-    fn attention_core(&self, il: usize, qp: &[f32], iq: &[f32], iw: &[f32], p0: usize, kv: &Kv, nt: usize, try_sel: bool) -> Vec<f32> {
+    fn attention_core(&self, il: usize, qp: &[f32], iq: &[f32], iw: &[f32], p0: usize, kv: &mut Kv, nt: usize, try_sel: bool) -> Vec<f32> {
         let cfg = &self.cfg;
         let (nh, hd) = (cfg.n_head, cfg.head_dim);
         let (ih, id) = (cfg.idx_heads, cfg.idx_dim);
@@ -1732,22 +1732,6 @@ impl<'a> NemoModel<'a> {
         let wscale = 1.0 / ((id * ih) as f32).sqrt();
         let scale = 1.0 / (hd as f32).sqrt();
         let t_core = std::time::Instant::now();
-<<<<<<< HEAD
-        if sel_on && fast() && !self.force_host && !self.dumping()
-            && (ih, id, cfg.idx_top_k, nh, hd) == (4, 128, 2048, 16, 256)
-            && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
-            && let Some(d) = crate::deepseek::mat::dev::get()
-        {
-            // Release the device lock before projecting the attention output.
-            let got = d.lock().unwrap().nemo_sparse(&mut kv.sparse, kc, vc, ic, &qp, &iq, &iw, nt, n_kv);
-            if let Some(a) = got {
-                ATT_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                let y = matvec_rows(o, &a.chunks_exact(nh * hd).collect::<Vec<_>>());
-                return y.chunks_exact(o.rows).map(|c| c.to_vec()).collect();
-            }
-            kv.sparse = None;
-        }
-=======
         // Past `idx_top_k` keys: the indexer and the attention on the GPU, over the rows it keeps on the card.
         if sel_on && self.gpu_attention(nt) {
             match self.attention_prompt(il, qp, iq, iw, p0, kv, try_sel) {
@@ -1758,8 +1742,22 @@ impl<'a> NemoModel<'a> {
                 None => cpu_fallback(ATT),
             }
         }
+        // A decode token or a chunk too short for `gpu_attention`, past `idx_top_k` keys (main's STRATA_NEMO_FAST path):
+        // the key selection and the sparse attention on the GPU, over a device mirror of this layer's cache that takes
+        // only the rows added since the last call.
+        if sel_on && fast() && !self.force_host && !self.dumping()
+            && (ih, id, cfg.idx_top_k, nh, hd) == (4, 128, 2048, 16, 256)
+            && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
+            && let Some(d) = crate::deepseek::mat::dev::get()
+        {
+            let got = d.lock().unwrap().nemo_sparse(&mut kv.sparse, &kv.k, &kv.v, &kv.idx, qp, iq, iw, nt, p0 + nt);
+            if let Some(a) = got {
+                ATT_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                return a;
+            }
+            kv.sparse = None;
+        }
         let (kc, vc, ic) = (&kv.k, &kv.v, &kv.idx);
->>>>>>> pr-531
         // The keys each query attends, ascending (None: all that precede it).
         let picks: Vec<Option<Vec<u32>>> = (0..nt).into_par_iter().map(|t| {
             let valid = p0 + t + 1;
@@ -1908,65 +1906,20 @@ impl<'a> NemoModel<'a> {
             let line: Vec<String> = (0..NB).map(|i| format!("{}: {} ({:.1}%)", names[i], cnt[i], if tot > 0 { 100.0 * bts[i] as f64 / tot as f64 } else { 0.0 })).collect();
             eprintln!("CHUNK HIST staged experts {} ({} MiB): {}", cnt.iter().sum::<usize>(), tot >> 20, line.join("  "));
         }
-<<<<<<< HEAD
         // Staged experts with at most `STRATA_NEMO_CPUMIN` token uses run on the CPU concurrently with the GPU groups.
-=======
-        // Staged experts with at most `STRATA_NEMO_CPUMIN` token uses run on the CPU concurrently with the GPU call.
-        let cpumin: usize = std::env::var("STRATA_NEMO_CPUMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
->>>>>>> pr-531
         let staged = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu == Some(crate::deepseek::mat::dev::STAGED);
         let (cpu_exs, gpu_exs): (Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>, Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>) =
             exs.iter().partition(|x| cpumin > 0 && staged(x) && x.1.len() <= cpumin);
         // All of them in one call: `relu2_chunk` streams the staged ones through its slots.
         let sums_gpu = || {
             let mut sums = vec![vec![0f32; nl]; nt];
-<<<<<<< HEAD
-            let exs = &gpu_exs;
-            let mut i = 0;
-            while i < exs.len() {
-                let (mut j, mut bytes) = (i, 0usize);
-                while j < exs.len() && (j == i || bytes + exs[j].2.data.len() + exs[j].3.data.len() <= budget) {
-                    if exs[j].2.gpu == Some(crate::deepseek::mat::dev::STAGED) { bytes += exs[j].2.data.len() + exs[j].3.data.len(); }
-                    j += 1;
-                }
-                let g = &exs[i..j];
-                let ups: Vec<Mat> = g.iter().map(|x| x.2).collect();
-                let downs: Vec<Mat> = g.iter().map(|x| x.3).collect();
-                let pairs: Vec<Vec<(usize, usize, f32)>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
-                let t_r2 = std::time::Instant::now();
-                let got = if self.device_moe {
-                    crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP)
-                } else { None };
-                R2_NS.fetch_add(t_r2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                match got {
-                    Some(y) => {
-                        if std::env::var_os("STRATA_NEMO_CHECK").is_some() {
-                            // The same group on the CPU, to compare the GPU kernel with.
-                            let mut want = vec![0f32; nt * nl];
-                            for x in g {
-                                let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
-                                let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
-                                let mut h = matvec_rows(&up, &xs);
-                                h.iter_mut().for_each(|v| *v = relu_sqr(*v));
-                                let o = matvec_rows(&down, &h.chunks_exact(up.rows).collect::<Vec<_>>());
-                                for (&(t, kk), d) in x.1.iter().zip(o.chunks_exact(nl)) { for (a, b) in want[t * nl..(t + 1) * nl].iter_mut().zip(d) { *a += sels[t][kk].1 * b; } }
-                            }
-                            let num: f32 = want.iter().zip(&y).map(|(a, b)| (a - b) * (a - b)).sum();
-                            let den: f32 = want.iter().map(|a| a * a).sum();
-                            eprintln!("CHECK group of {} experts: relu2_chunk vs CPU rel err {:.3e}", g.len(), (num / den).sqrt());
-                        }
-                        for (s, y) in sums.iter_mut().zip(y.chunks_exact(nl)) { for (a, b) in s.iter_mut().zip(y) { *a += b; } }
-                    }
-                    None => {
-                        let outs: Vec<Vec<f32>> = g.par_iter().map(|x| {
-=======
             let g = &gpu_exs[..];
             if g.is_empty() { return sums; }
             let ups: Vec<Mat> = g.iter().map(|x| x.2).collect();
             let downs: Vec<Mat> = g.iter().map(|x| x.3).collect();
             let pairs: Vec<Vec<(usize, usize, f32)>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
             let t_r2 = std::time::Instant::now();
-            let got = crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP);
+            let got = if self.device_moe { crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP) } else { None };
             R2_NS.fetch_add(t_r2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             match got {
                 Some(y) => {
@@ -1974,7 +1927,6 @@ impl<'a> NemoModel<'a> {
                         // The same experts on the CPU, to compare the GPU kernel with.
                         let mut want = vec![0f32; nt * nl];
                         for x in g {
->>>>>>> pr-531
                             let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
                             let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
                             let mut h = matvec_rows(&up, &xs);

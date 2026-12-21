@@ -2429,10 +2429,11 @@ impl Backend for Gpu {
         anyhow::ensure!(dk == 128 && r == 3, "unsupported Nano key width or update count");
         let ch = h * (4 * dk + 3 * dv);
         launch!(self, "nemo_l2", cfg(((4 * h) as u32, 1), 128, 0), mixed, ch as i32);
-        self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, h, dk, dv, r, 1, ch, scale, eps, dmin)
+        self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, 0, h, dk, dv, r, 1, ch, scale, eps, dmin)
     }
 
-    fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+    // `_rec` is the Vulkan scan's record scratch (PR #531); this kernel computes the records itself.
+    fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, _rec: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && r == 3 && (4..=64).contains(&dv) && dv % 4 == 0 && ch == h * (4 * dk + 3 * dv)
             && (1..=65535).contains(&nt), "unsupported Nano scan shape");
