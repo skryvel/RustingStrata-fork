@@ -726,7 +726,12 @@ impl Engine {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
-            defer_preload,
+            // The GPU path opens (`STRATA_DS_GPU=0` keeps it shut, as `deepseek::mat` reads it), is Vulkan
+            // (`--backend vulkan`, or no backend given and CUDA does not load, as `backend::open` decides) and its
+            // first device, where the arena lives, has the heap for it.
+            defer_preload, vk_arena: self.arena && self.gpu && std::env::var("STRATA_DS_GPU").as_deref() != Ok("0")
+                && self.backend.as_deref().map_or_else(|| rusting_strata::cuda::device_uuids().is_empty(), |b| b == "vulkan")
+                && rusting_strata::vulkan::host_arena_possible(self.device.first().copied().unwrap_or(0)),
         })?;
         if kazet::is(&g) {
             self.ctx = rusting_strata::ctx_limit(kazet::WINDOW);
@@ -846,24 +851,31 @@ impl Engine {
     /// The VRAM a model's own forward needs beyond its weight budget and `--vram-margin`: the K/V cache, the state and
     /// the prompt scratch, which are allocated after the budget fills. `deepseek::mat::reserve_for` turns `--ctx` and
     /// the prefill chunk into a size; 0 for the architectures without a measurement. Only when `--vram-margin` was
-    /// given: without it the budget is the fraction's, as before the floor. Called where the architecture is known,
-    /// before its forward opens the GPUs.
+    /// given: without it the budget is the fraction's, as before the floor, but for NemoChonk's prompt path on Vulkan,
+    /// whose chunk scratch grows with `STRATA_NEMO_CHUNK` past what the fraction leaves free. Called where the
+    /// architecture is known, before its forward opens the GPUs.
     fn own_reserve(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
-        if !self.margin_given() {
-            // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
-            if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
-                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
-            }
-            return;
-        }
         // What the engines read: `--ctx` through `crate::ctx_limit`, else the trained context (Hy4 and Raon default to
         // 32768 when the file does not say).
         let trained = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64()).map(|v| v as usize)
             .unwrap_or(if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::raon::ARCH { 32768 } else { self.ctx });
         let ctx = rusting_strata::ctx_limit(trained);
+        // NemoChonk's rows on the card grow with the tokens a session holds, not with the trained context (1M tokens,
+        // 15 GB of reserve): `--ctx` when given, else at most 65536 tokens.
+        let ctx_vk = if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) == 0 { ctx.min(1 << 16) } else { ctx };
+        let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, own_chunk(arch));
+        if !self.margin_given() {
+            // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
+            if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
+                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
+            }
+            rusting_strata::deepseek::mat::dev_set_reserve_vulkan(reserve_vk);
+            return;
+        }
         rusting_strata::deepseek::mat::dev_set_reserve(rusting_strata::deepseek::mat::reserve_for(arch, ctx, own_chunk(arch)));
+        rusting_strata::deepseek::mat::dev_set_reserve_vulkan(reserve_vk);
     }
 
     /// Models on their own code path never call `Engine::runner`, the only place that reads a calibration file.
@@ -4823,7 +4835,8 @@ fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
     if let Some(n) = var(key) { return n; }
     // The default each own forward reads when the variable is unset (`forward.rs` of the architecture). Inkling 2's
     // GPU chunk is `device::pf_tokens()` (2048 on one device, 512 on two); its reserve is 0 here either way.
-    if arch == "gemma4" || arch == rusting_strata::raon::ARCH || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH { 256 }
+    if arch == rusting_strata::nemochonk::ARCH { rusting_strata::nemochonk::forward::DEFAULT_CHUNK }
+    else if arch == "gemma4" || arch == rusting_strata::raon::ARCH || arch == rusting_strata::muse_glimmer::ARCH { 256 }
     else if arch == "glm5-next" || arch == "deepseek41" { 512 }
     else if rusting_strata::inkling2::is_arch(arch) { 2048 }
     else { 1024 }  // Hy4, Kolibri, GigaChat 4
@@ -4832,7 +4845,8 @@ fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
 /// The chunk a user gets without a calibration file. `None`: the engine prefills one token at a time and reads no
 /// chunk at all, so there is no chunk to search and none to write.
 fn arch_default_chunk(arch: &str) -> Option<usize> {
-    if arch == "gemma4" || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH { Some(256) }
+    if arch == "gemma4" || arch == rusting_strata::muse_glimmer::ARCH { Some(256) }
+    else if arch == rusting_strata::nemochonk::ARCH { Some(rusting_strata::nemochonk::forward::DEFAULT_CHUNK) }
     else if arch == "glm5-next" { Some(512) }
     else if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH { Some(1024) }
     else if rusting_strata::inkling2::is_arch(arch) { Some(256) }  // its GPU prefill clamps to 256
@@ -4843,7 +4857,9 @@ fn arch_default_chunk(arch: &str) -> Option<usize> {
 /// The chunk values to search for `arch`, and one line per value dropped or added with the reason; `None` when the
 /// engine reads no chunk.
 fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<String>)> {
-    let d = arch_default_chunk(arch)?;
+    // A default chunk larger than the context reads every prompt that fits in one chunk, as a chunk of the context
+    // does: that one stands for the default.
+    let d = arch_default_chunk(arch)?.min(s.ctx);
     let p = s.pp.iter().max().copied().unwrap_or(0);
     let mut dropped: Vec<(String, Vec<usize>)> = Vec::new();
     let mut added: Vec<String> = Vec::new();
@@ -4868,11 +4884,11 @@ fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<Stri
         }
     }
     // The engine's own default must be in the space; otherwise the baseline would be a point nobody searches.
-    if d <= s.ctx && !chunks.contains(&d) {
+    if !chunks.contains(&d) {
         chunks.push(d);
         added.push(format!("chunk {d} added: the engine default is the baseline"));
     }
-    if d <= s.ctx {
+    {
         // A chunk splits only the prompts longer than it: below the default it is searched only when a workload is at
         // least the default long, above it only when one is longer. Otherwise it ties the default on every workload
         // and wins on decode noise, then slows the long prompts nobody measured (#143: 1024 won on pp512 alone).
@@ -5027,14 +5043,16 @@ fn check_workload_ctx(s: &CalibSettings) -> anyhow::Result<()> {
 }
 
 /// The baseline must be what a user runs today without a calibration file: the engine's own chunk (4096 for the
-/// main engine, 256/512/1024 for Gemma 4/GLM/Hy4 and Kolibri, 256 for Inkling 2, none for DeepSeek), short 32, the physical
-/// core count (left to the engine's own default), and no drafts. Not the first point of the search space.
+/// main engine, 256/512/1024 for Gemma 4/GLM/Hy4 and Kolibri, 256 for Inkling 2, 8192 for NemoChonk, none for DeepSeek;
+/// cut to `--ctx` as `chunk_candidates` cuts it), short 32, the physical core count (left to the engine's own
+/// default), and no drafts. Not the first point of the search space.
 fn baseline_knobs(space: &[KnobSpec], arch: &str) -> Knobs {
     let mut k = Knobs::default();
     let default_chunk = arch_default_chunk(arch).unwrap_or(4096) as f64;
     for s in space {
         let v = match s.name.as_str() {
-            "chunk" => default_chunk,
+            // The largest searched chunk up to the default: `chunk_candidates` cut the default to the context.
+            "chunk" => s.values.iter().copied().filter(|&c| c <= default_chunk).fold(f64::NAN, f64::max),
             "short" => 32.0,
             "mtp" => 0.0,
             _ => s.values.first().copied().unwrap_or(0.0),
@@ -8757,13 +8775,17 @@ mod calibrate_cli_tests {
     #[test]
     fn the_baseline_chunk_is_each_engines_own_default() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
+        // NemoChonk's 8192 is cut to the default --ctx of 4096: a prompt that fits runs in one chunk either way.
         for (arch, want) in [("gemma4", 256), ("glm5-next", 512), ("hy_v4_flash", 1024), ("kolibri1", 1024), ("gigachat4", 1024),
-                             ("inkling2_loop", 256), ("inkling2", 256), ("nemochonk", 256), ("qwen35moe", 4096)] {
+                             ("inkling2_loop", 256), ("inkling2", 256), ("nemochonk", 4096), ("qwen35moe", 4096)] {
             let space = build_space(arch, &s, true);
             let base = baseline_knobs(&space, arch);
             assert_eq!(base.i("chunk"), Some(want), "{arch}");
             assert!(space[0].values.contains(&(want as f64)), "{arch} baseline must be searchable");
         }
+        let mut long = CalibSettings::new(PathBuf::from("m.gguf"));
+        long.ctx = 16384;
+        assert_eq!(baseline_knobs(&build_space("nemochonk", &long, true), "nemochonk").i("chunk"), Some(8192));
         // DeepSeek prefills one token at a time: there is no chunk to search or write.
         assert!(build_space("deepseek41", &s, true).is_empty());
         assert_eq!(arch_default_chunk("deepseek41"), None);
@@ -8782,7 +8804,7 @@ mod calibrate_cli_tests {
     fn own_chunk_follows_each_forward_default_and_its_variable() {
         let unset = |_: &str| None;
         assert_eq!(["gemma4", "glm5-next", "deepseek41", "hy_v4_flash", "kolibri1", "gigachat4", "raon1", "inkling2_loop", "nemochonk"]
-            .map(|a| own_chunk_with(a, unset)), [256, 512, 512, 1024, 1024, 1024, 256, 2048, 256]);
+            .map(|a| own_chunk_with(a, unset)), [256, 512, 512, 1024, 1024, 1024, 256, 2048, 8192]);
         // The variable each architecture reads, and only that one.
         let (gemma, glm, ds) = (|k: &str| (k == "STRATA_G4_CHUNK").then_some(128),
                                 |k: &str| (k == "STRATA_GLM_CHUNK").then_some(768),

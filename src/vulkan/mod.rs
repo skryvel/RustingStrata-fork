@@ -102,19 +102,42 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_gdp", include_bytes!("spv/nemo_gdp.spv")),
     ("nemo_conv_chunk", include_bytes!("spv/nemo_conv_chunk.spv")),
     ("nemo_gdp_scan", include_bytes!("spv/nemo_gdp_scan.spv")),
+    ("nemo_gdp_gram", include_bytes!("spv/nemo_gdp_gram.spv")),
     ("nemo_gdp_norm", include_bytes!("spv/nemo_gdp_norm.spv")),
     ("nemo_read", include_bytes!("spv/nemo_read.spv")),
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
+    ("nemo_kv_rows", include_bytes!("spv/nemo_kv_rows.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
     ("nemo_scores", include_bytes!("spv/nemo_scores.spv")),
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
+    ("idx_score", include_bytes!("spv/idx_score.spv")),
+    ("idx_select", include_bytes!("spv/idx_select.spv")),
+    ("idx_score_cm", include_bytes!("spv/idx_score_cm.spv")),
+    ("attn_sel_wide", include_bytes!("spv/attn_sel_wide.spv")),
+    ("attn_sel_cm", include_bytes!("spv/attn_sel_cm.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
+    ("quant_f8", include_bytes!("spv/quant_f8.spv")),
+    ("moe_f8", include_bytes!("spv/moe_f8.spv")),
+    ("moe_f8_256", include_bytes!("spv/moe_f8_256.spv")),
+    ("gemm_h_bf16", include_bytes!("spv/gemm_h_bf16.spv")),
+    ("gemm_h_mxfp8", include_bytes!("spv/gemm_h_mxfp8.spv")),
 ];
+
+thread_local! {
+    /// Calls of `idx_score_cm` on this thread so far: per thread, so that tests running side by side see only their own.
+    static IDX_SCORE_CM_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// Calls of `idx_score_cm` made on this thread so far (tests: the cooperative-matrix scorer ran, or did not).
+pub fn idx_score_cm_runs() -> u64 { IDX_SCORE_CM_RUNS.with(|c| c.get()) }
+/// Whether `idx_score_cm` was refused once.
+static CM_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether `attn_sel_cm` was refused once.
+static ATTN_CM_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The kernels that use `double` (RoPE angles, quantizer reciprocals), built again with `-DNO_FP64` by `tools/gen_spirv.sh`:
 /// float-float arithmetic and `fdiv`, no Float64 capability. A device without shaderFloat64 (Intel Arc) runs these.
@@ -242,6 +265,9 @@ struct Inner {
     freed: crate::hip::RecentFrees,
     /// `--vram-margin` in bytes (`Backend::set_vram_margin`): device-local VRAM `alloc` keeps free. 0: no floor.
     margin: std::sync::atomic::AtomicUsize,
+    /// `Inner::check_budget`: what other processes held of the device-local heap at the first check (None before it),
+    /// and the shortfall of the last warning (0: none yet).
+    overcommit: Mutex<(Option<u64>, u64)>,
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
@@ -270,11 +296,18 @@ struct Inner {
     gqa1: bool,
     /// VK_KHR_cooperative_matrix with the 16 x 16 x 16 f16 / f32 shape is enabled (`gemm_f`, `attn_prefill`).
     coop: bool,
+    /// `idx_select` can run: 1024-thread workgroups (size, invocations and subgroups a workgroup at the subgroup size
+    /// the pipelines get) and subgroup ballot and vote in compute shaders.
+    sel1024: bool,
+    /// Subgroup vote in compute shaders (`idx_score_cm`'s `subgroupAll`).
+    vote: bool,
     /// Without cooperative matrices: run the tiled `attn_prefill_tile` (one KV-head tile shared by 32 query/head tasks)
     /// when the device allows it. STRATA_VK_DP_OLD=1 keeps the older per-query `attn_prefill_dp`.
     dp_tile: bool,
     /// Int8 cooperative matrix K-dimension (`32` for NVIDIA `16x16x32`, `16` for AMD RDNA3/3.5 `16x16x16`, `0` = off).
     coop_i8: u32,
+    /// VK_EXT_shader_float8 with 16 x 16 x 16 E4M3 x E5M2 / f32 cooperative matrices is enabled (`moe_f8`).
+    coop_f8: bool,
     /// Without int8 cooperative matrices, GEMMs of quantized weights run as gemmi_dp (int8 dot products), else as
     /// gemm_f_dp (`gemm_raw`): false without hardware int8 dot products, except on RADV.
     dp4: bool,
@@ -437,6 +470,61 @@ fn supported_subgroup(min: u32, max: u32, default: u32, request: bool) -> bool {
         || (min == max && min == default && matches!(default, 32 | 64))
 }
 
+/// The usable devices (`unusable`) with their names, the reasons of the others, and which of them is GPU index
+/// `device` (`backend::device_order`), if any.
+fn pick_device(instance: &ash::Instance, device: usize) -> (Option<usize>, Vec<(vk::PhysicalDevice, String)>, Vec<String>) {
+    let mut usable = vec![];
+    let mut why = vec![];
+    for pd in unsafe { instance.enumerate_physical_devices() }.unwrap_or_default() {
+        let p = unsafe { instance.get_physical_device_properties(pd) };
+        let name = p.device_name_as_c_str().map_or("?".into(), |s| s.to_string_lossy().into_owned());
+        match unusable(instance, pd) { None => usable.push((pd, name, p.device_type)), Some(w) => why.push(format!("{name}: {w}")) }
+    }
+    // Discrete GPUs first (stable), so device 0 is the dedicated card, not an integrated GPU that comes first in the driver's list.
+    usable.sort_by_key(|u| match u.2 { vk::PhysicalDeviceType::DISCRETE_GPU => 0, vk::PhysicalDeviceType::INTEGRATED_GPU => 1, _ => 2 });
+    let usable: Vec<_> = usable.into_iter().map(|u| (u.0, u.1)).collect();
+    // `device` counts as CUDA does where CUDA knows the cards, so that an index is the same card on both backends:
+    // CUDA puts the fastest card first and Vulkan does not, so device 1 of a run that fell back from CUDA to
+    // Vulkan for that device only was the card device 0 already ran on.
+    let ids: Vec<_> = usable.iter().map(|u| {
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        unsafe { instance.get_physical_device_properties2(u.0, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut id)) };
+        id.device_uuid
+    }).collect();
+    let pick = crate::backend::device_order(&crate::cuda::device_uuids(), &ids).get(device).copied().flatten();
+    (pick, usable, why)
+}
+
+/// The heap a host-visible arena takes memory from (`Backend::host_heap_free`, `alloc_host_mapped`): that of the
+/// first memory type `buffer` takes for a host-visible, coherent and cached allocation (`mem_type_ok`: outside device
+/// memory, not AMD's uncached types), on a device that is no iGPU and whose driver has `VK_EXT_memory_budget`. None
+/// otherwise.
+fn arena_heap(mem: &vk::PhysicalDeviceMemoryProperties, igpu: bool, budget: bool) -> Option<usize> {
+    if igpu || !budget { return None; }
+    (0..mem.memory_type_count as usize).map(|i| mem.memory_types[i])
+        .find(|t| mem_type_ok(t.property_flags, HOST[0], false))
+        .map(|t| t.heap_index as usize)
+}
+
+/// Whether GPU index `device` (as `Vk::new` counts it) has the heap a host-visible arena needs (`arena_heap`), asked
+/// before the backend opens: a Vulkan instance and property queries, no logical device. False when it cannot tell.
+pub fn host_arena_possible(device: usize) -> bool {
+    let Ok(entry) = (unsafe { ash::Entry::load() }) else { return false };
+    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+    let Ok(instance) = (unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }) else { return false };
+    let (pick, usable, _) = pick_device(&instance, device);
+    let ok = pick.is_some_and(|i| {
+        let pd = usable[i].0;
+        let igpu = unsafe { instance.get_physical_device_properties(pd) }.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let budget = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default().iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME));
+        let mem = unsafe { instance.get_physical_device_memory_properties(pd) };
+        arena_heap(&mem, igpu, budget).is_some()
+    });
+    unsafe { instance.destroy_instance(None) };
+    ok
+}
+
 /// Why `pd` cannot run the kernels, if it cannot.
 fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> {
     let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
@@ -469,6 +557,20 @@ fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> 
     (!missing.is_empty()).then(|| format!("missing {}", missing.join(", ")))
 }
 
+/// `VkPhysicalDeviceShaderFloat8FeaturesEXT` (VK_EXT_shader_float8), newer than the headers of ash 0.38.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Float8Features { s_type: vk::StructureType, p_next: *mut std::ffi::c_void, shader_float8: vk::Bool32, shader_float8_cooperative_matrix: vk::Bool32 }
+impl Default for Float8Features {
+    fn default() -> Self { Float8Features { s_type: vk::StructureType::from_raw(F8_FEATURES), p_next: std::ptr::null_mut(), shader_float8: 0, shader_float8_cooperative_matrix: 0 } }
+}
+// SAFETY: laid out as the Vulkan struct, which extends VkPhysicalDeviceFeatures2 (and so VkDeviceCreateInfo).
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Float8Features {}
+/// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT`, `VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT` and `_E5M2_EXT`.
+const F8_FEATURES: i32 = 1000567000;
+const F8_E4M3: i32 = 1000491002;
+const F8_E5M2: i32 = 1000491003;
+
 /// Feature chain for querying (all false) or enabling (filled by the caller).
 fn features<'a>(f11: &'a mut vk::PhysicalDeviceVulkan11Features<'static>, f12: &'a mut vk::PhysicalDeviceVulkan12Features<'static>,
                 f13: &'a mut vk::PhysicalDeviceVulkan13Features<'static>) -> vk::PhysicalDeviceFeatures2<'a> {
@@ -476,6 +578,8 @@ fn features<'a>(f11: &'a mut vk::PhysicalDeviceVulkan11Features<'static>, f12: &
 }
 
 impl Vk {
+    /// Whether the cooperative-matrix kernels run (`idx_score_cm`: also subgroup vote).
+    pub fn coop_scores(&self) -> bool { self.0.coop && self.0.vote }
     /// The usable GPU with index `device` (`backend::device_order`). Fails with "Vulkan init" (and the reasons) when there is none.
     pub fn new(device: usize) -> anyhow::Result<Vk> {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
@@ -493,25 +597,7 @@ impl Vk {
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
             .context("Vulkan init")?;
-        let mut usable = vec![];
-        let mut why = vec![];
-        for pd in unsafe { instance.enumerate_physical_devices() }.unwrap_or_default() {
-            let p = unsafe { instance.get_physical_device_properties(pd) };
-            let name = p.device_name_as_c_str().map_or("?".into(), |s| s.to_string_lossy().into_owned());
-            match unusable(&instance, pd) { None => usable.push((pd, name, p.device_type)), Some(w) => why.push(format!("{name}: {w}")) }
-        }
-        // Discrete GPUs first (stable), so device 0 is the dedicated card, not an integrated GPU that comes first in the driver's list.
-        usable.sort_by_key(|u| match u.2 { vk::PhysicalDeviceType::DISCRETE_GPU => 0, vk::PhysicalDeviceType::INTEGRATED_GPU => 1, _ => 2 });
-        let usable: Vec<_> = usable.into_iter().map(|u| (u.0, u.1)).collect();
-        // `device` counts as CUDA does where CUDA knows the cards, so that an index is the same card on both backends:
-        // CUDA puts the fastest card first and Vulkan does not, so device 1 of a run that fell back from CUDA to
-        // Vulkan for that device only was the card device 0 already ran on.
-        let ids: Vec<_> = usable.iter().map(|u| {
-            let mut id = vk::PhysicalDeviceIDProperties::default();
-            unsafe { instance.get_physical_device_properties2(u.0, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut id)) };
-            id.device_uuid
-        }).collect();
-        let pick = crate::backend::device_order(&crate::cuda::device_uuids(), &ids).get(device).copied().flatten();
+        let (pick, usable, why) = pick_device(&instance, device);
         let Some((pd, name)) = pick.map(|i| usable[i].clone()) else {
             unsafe { instance.destroy_instance(None) };
             return Err(anyhow!("no usable Vulkan device {device} ({} usable; {})", usable.len(), why.join("; "))).context("Vulkan init");
@@ -519,7 +605,10 @@ impl Vk {
         crate::say!("vulkan device {device}: {name}");
         // ponytail: the instance leaks if device setup below fails; it is a one-time startup error.
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
-        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg)) };
+        let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg).push_next(&mut p11)) };
+        let sg_ops = if p11.subgroup_supported_stages.contains(vk::ShaderStageFlags::COMPUTE) { p11.subgroup_supported_operations } else { vk::SubgroupFeatureFlags::empty() };
+        let (max_sgs, dev_sg) = (sg.max_compute_workgroup_subgroups, p11.subgroup_size);
         let request_sg = sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let wave64 = sg.min_subgroup_size == 64;
         // A compute-only family (AMD's async compute rings) first: the graphics ring is the desktop's, and a long
@@ -549,6 +638,15 @@ impl Vk {
             else if shape(32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 32 }
             else if shape(16, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 16 }
             else { 0 };
+        // E4M3 x E5M2 products summed in f32 (VK_EXT_shader_float8, RDNA4 on RADV): the routed experts' GEMMs (`moe_f8`).
+        let (e4m3, e5m2) = (vk::ComponentTypeKHR::from_raw(F8_E4M3), vk::ComponentTypeKHR::from_raw(F8_E5M2));
+        let mut f8f = Float8Features { s_type: vk::StructureType::from_raw(F8_FEATURES), ..Default::default() };
+        let coop_f8 = coop && has(c"VK_EXT_shader_float8") && props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (16, 16, 16)
+            && c.scope == vk::ScopeKHR::SUBGROUP && c.a_type == e4m3 && c.b_type == e5m2 && c.c_type == vk::ComponentTypeKHR::FLOAT32
+            && c.result_type == vk::ComponentTypeKHR::FLOAT32) && {
+            unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f8f)) };
+            f8f.shader_float8 == vk::TRUE && f8f.shader_float8_cooperative_matrix == vk::TRUE
+        };
         // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
         // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
         // proprietary driver does that so slowly that its float GEMM is 11x faster there (issue #133: prefill 30 vs
@@ -578,9 +676,16 @@ impl Vk {
         let gfx11 = dev_props.vendor_id == 0x1002 && (igpu || (coop && coop_i8 != 32)
             || ["GFX11", "STRIX", "PHOENIX", "KRACKAN", "NAVI3", "RADEON 8", "RADEON 7", "RX 7"]
                 .iter().any(|k| name_up.contains(k)));
+        // idx_select: 1024 threads a workgroup, in subgroups of 32 (requested) or the device's fixed size.
+        let vote = sg_ops.contains(vk::SubgroupFeatureFlags::VOTE);
+        let sel1024 = limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_work_group_size[0] >= 1024
+            && max_sgs >= 1024 / if wave64 || !request_sg { dev_sg.max(1) } else { 32 }
+            && vote && sg_ops.contains(vk::SubgroupFeatureFlags::BALLOT);
         let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_shared_memory_size >= 32 << 10
             && std::env::var_os("STRATA_VK_DP_OLD").is_none();
         if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
+        if coop_f8 { exts.push(c"VK_EXT_shader_float8".as_ptr()) }
+        let mut f8f = Float8Features { s_type: vk::StructureType::from_raw(F8_FEATURES), shader_float8: vk::TRUE, shader_float8_cooperative_matrix: vk::TRUE, ..Default::default() };
         let mut fdc = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default();
         let amd_coherent = has(ash::amd::device_coherent_memory::NAME) && {
             unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut fdc)) };
@@ -611,6 +716,7 @@ impl Vk {
         f.features.shader_int64 = vk::TRUE;
         f.features.shader_float64 = if fp64 { vk::TRUE } else { vk::FALSE };
         if coop { f = f.push_next(&mut fcoop) }
+        if coop_f8 { f = f.push_next(&mut f8f) }
         if stats { f = f.push_next(&mut fstats) }
         if amd_coherent { f = f.push_next(&mut fdc) }
         if cond { f = f.push_next(&mut fcr) }
@@ -687,7 +793,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, sel1024, vote, dp_tile, coop_i8, coop_f8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -725,8 +831,8 @@ impl Vk {
         let amd = if v.0.amd_plain || v.0.amd_coherent { format!(", device-coherent memory {}", yn(v.0.amd_coherent)) } else { String::new() };
         let i8_s = match v.0.coop_i8 { 32 => "yes (16x16x32)", 16 => "yes (16x16x16)", _ => "no" };
         let igpu_s = if v.0.igpu { ", iGPU unified" } else { "" };
-        crate::detail!("vulkan: {name} ({} {}){amd}{igpu_s}, cooperative matrix f16 {} int8 {i8_s}, int8 dot product {}, conditional rendering {}, maxComputeSharedMemorySize {}",
-            s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
+        crate::detail!("vulkan: {name} ({} {}){amd}{igpu_s}, cooperative matrix f16 {} int8 {i8_s} e4m3 x e5m2 {}, int8 dot product {}, conditional rendering {}, maxComputeSharedMemorySize {}",
+            s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.coop_f8), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
         if !v.0.coop { crate::detail!("vulkan: prefill attention: {} (no cooperative matrices)", if v.0.dp_tile { "tiled" } else { "per-query" }); }
         Ok(v)
     }
@@ -803,6 +909,7 @@ impl Inner {
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut last_err = anyhow::anyhow!("no matching memory type for {bytes} bytes");
         let mut mem_ok = None;
+        let mut ty = 0;
         'outer: for want in candidates {
             for i in 0..self.mem.memory_type_count {
                 if req.memory_type_bits & (1 << i) != 0 && ok(self.mem.memory_types[i as usize].property_flags, want) {
@@ -812,7 +919,7 @@ impl Inner {
                             None,
                         )
                     } {
-                        Ok(m) => { mem_ok = Some(m); break 'outer; }
+                        Ok(m) => { (mem_ok, ty) = (Some(m), i); break 'outer; }
                         Err(e) => last_err = anyhow::Error::from(e).context(format!("allocate {bytes} bytes")),
                     }
                 }
@@ -820,7 +927,33 @@ impl Inner {
         }
         let mem = match mem_ok { Some(m) => m, None => { unsafe { self.dev.destroy_buffer(buf, None) }; return Err(last_err); } };
         unsafe { self.dev.bind_buffer_memory(buf, mem, 0) }?;
+        let h = self.mem.memory_types[ty as usize].heap_index as usize;
+        if self.budget && !self.igpu && req.size >= 1 << 20 && self.mem.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            self.check_budget(h, req.size);
+        }
         Ok((buf, mem))
+    }
+
+    /// A warning when an allocation of `bytes` has left device-local heap `h` short, and again each time the shortfall
+    /// has grown by a further 256 MiB: the kernel driver then keeps buffers in system memory, where the kernels read
+    /// them over PCIe. Short is this process's usage past the `VK_EXT_memory_budget` budget, or, as RADV's budget
+    /// grows by what the kernel moved out (it is the usage plus what the kernel has free), the heap less the budget
+    /// fallen below what other processes held at the first check. Other processes that free VRAM after it hide a
+    /// shortfall of that size.
+    fn check_budget(&self, h: usize, bytes: u64) {
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pd, &mut p) };
+        let _ = p;
+        let (used, budget, heap) = (b.heap_usage[h], b.heap_budget[h], self.mem.memory_heaps[h].size);
+        let mut oc = self.overcommit.lock().unwrap_or_else(|e| e.into_inner());
+        let others = *oc.0.get_or_insert(heap.saturating_sub(budget));
+        let short = used.saturating_sub(budget).max(others.saturating_sub(heap.saturating_sub(budget)));
+        if short >= (128 << 20).max(oc.1 + (256 << 20) * (oc.1 > 0) as u64) {
+            oc.1 = short;
+            crate::say!("warning: VRAM overcommitted by about {} MiB (this process {} MiB, others {} MiB, heap {} MiB, after allocating {} MiB); \
+                the driver keeps buffers in system memory: lower STRATA_DS_GPU_EXPERTS or the chunk size", short >> 20, used >> 20, others >> 20, heap >> 20, bytes >> 20);
+        }
     }
 
     /// Where ops record: the graph being recorded, else the open command buffer.
@@ -1194,7 +1327,11 @@ impl Vk {
     }
 
     /// A zeroed buffer of `bytes` in memory `wants`; unless `DEVICE`, mapped, with its host pointer.
-    fn buf(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(Buf, *mut u8)> {
+    fn buf(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(Buf, *mut u8)> { self.buf_z(bytes, wants, true) }
+
+    /// `buf`, with host memory left unwritten unless `zero` (a buffer the caller fills completely: zeroing 1 GiB from
+    /// the host takes ~0.1 s, and the expert arena takes tens of them).
+    fn buf_z(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], zero: bool) -> anyhow::Result<(Buf, *mut u8)> {
         let (buf, mem) = self.0.buffer(bytes, wants)?;
         let host = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
@@ -1204,7 +1341,7 @@ impl Vk {
         let mut ptr = std::ptr::null_mut();
         if host {
             ptr = unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?.cast::<u8>();
-            unsafe { ptr.write_bytes(0, bytes) };
+            if zero { unsafe { ptr.write_bytes(0, bytes) }; }
         } else {
             // Outside any graph being recorded: zeroing is done once, now.
             let cb = self.0.open_cb(&mut st)?;
@@ -1279,6 +1416,20 @@ impl Vk {
         self.run("quant_q8", &[self.0.llama], [n_x, 1, 1], &[&x, &xq, &(x_stride as u32), &(cols as u32)])?;
         q8.1 = key;
         Ok(Some(xq))
+    }
+
+    /// A BF16 or MXFP8 matrix over a prompt chunk of at least 256 positions as `gemm_h`: gemm_f's f16 products in
+    /// tiles of 256 x 128. False (nothing done) where it does not apply (gemm_f runs it then).
+    fn gemm_h(&self, w: &GpuTensor, n: usize, x: u64, xs: usize, y: u64, ys: usize) -> anyhow::Result<bool> {
+        let (rows, cols) = (w.rows, w.cols);
+        let name = match w.ty { GgmlType::BF16 if w.ptr % 16 == 0 => "gemm_h_bf16", GgmlType::MXFP8 if cols % 128 == 0 => "gemm_h_mxfp8", _ => return Ok(false) };
+        if !self.0.coop || n < 256 || cols % 64 != 0 || rows % 8 != 0 || ys % 4 != 0 || y % 16 != 0 || xs % 4 != 0 || x % 16 != 0
+            || !spv_smem::shared_bytes(name, &[], 0).is_ok_and(|b| b <= self.0.smem_limit) {
+            return Ok(false);
+        }
+        let args: [&dyn Arg; 9] = [&w.ptr, &x, &y, &(n as u32), &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &w.scale];
+        self.run(name, &[], [rows.div_ceil(128), n.div_ceil(256), 1], &args)?;
+        Ok(true)
     }
 
     /// `gemm` over a tile list, or (tiles = 0) the dense matrix `wd` over positions 0 .. nd; as `gemm_raw` in
@@ -1417,6 +1568,42 @@ impl Backend for Vk {
     /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
 
+    /// Host-visible, coherent and cached memory only (GTT on a discrete AMD card): the CPU paths read what lives there
+    /// (experts run on the host), and uncached reads would be slow. None on an iGPU, whose device memory is that RAM.
+    /// Not zeroed here: the caller fills what it uses.
+    fn alloc_host_mapped(&self, bytes: usize) -> anyhow::Result<Option<(Buf, *mut u8)>> {
+        if self.0.igpu { return Ok(None); }
+        let (b, p) = self.buf_z(bytes, &HOST[..1], false)?;
+        Ok(Some((b, p)))
+    }
+
+    /// The budget less the usage of the arena's heap (`arena_heap`); None where there is none.
+    fn host_heap_free(&self) -> Option<usize> {
+        let h = arena_heap(&self.0.mem, self.0.igpu, self.0.budget)?;
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
+        let _ = p;
+        Some(b.heap_budget[h].saturating_sub(b.heap_usage[h]) as usize)
+    }
+
+    /// Inside `beside` with a transfer queue the copy goes there, ordered as `htod`'s copies are (after the compute
+    /// submitted before the step); elsewhere it is `dtod`.
+    fn dtod_side(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
+        let mut st = self.0.st();
+        if self.0.tq.is_none() || !st.beside { drop(st); return self.dtod(src, src_off, dst, dst_off, bytes); }
+        ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod_side: {bytes} bytes out of range");
+        if bytes == 0 { return Ok(()); }
+        let (s, so) = st.find(src.addr() + src_off as u64, bytes)?;
+        let (d, d_o) = st.find(dst.addr() + dst_off as u64, bytes)?;
+        let cb = self.0.topen(&mut st)?;
+        unsafe { self.0.dev.cmd_copy_buffer(cb, s, d, &[vk::BufferCopy::default().src_offset(so).dst_offset(d_o).size(bytes as u64)]) };
+        st.tbytes += bytes;
+        crate::backend::SIDE_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        if st.tbytes >= SUBMIT_BYTES { self.0.tsubmit(&mut st)?; }
+        Ok(())
+    }
+
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         let mut st = self.0.st();
@@ -1451,6 +1638,7 @@ impl Backend for Vk {
                 unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
                 st.staged = (at + c.len()).next_multiple_of(256);
                 st.tbytes += c.len();
+                crate::backend::SIDE_BYTES.fetch_add(c.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 if st.tbytes >= SUBMIT_BYTES { self.0.tsubmit(&mut st)?; }
             }
             return Ok(());
@@ -1560,6 +1748,15 @@ impl Backend for Vk {
         Ok((free, total))
     }
 
+    /// `VK_EXT_memory_budget`'s usage of the device-local heaps (not on an iGPU).
+    fn mem_used(&self) -> Option<usize> {
+        if !self.0.budget || self.0.igpu { return None; }
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
+        let _ = p;
+        Some(device_local_heaps(&self.0.mem).iter().map(|&h| b.heap_usage[h] as usize).sum())
+    }
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
 
     fn batch_overlaps(&self) -> bool { true }
@@ -1623,6 +1820,72 @@ impl Backend for Vk {
     fn signal_waiter(&self) -> Option<SignalWaiter> {
         let inner = Arc::clone(&self.0);
         Some(Arc::new(move |signal| inner.wait_signal(signal)))
+    }
+    /// With a transfer queue the copies go there, a `vkCmdCopyBuffer` with all regions of one pair of buffers, after
+    /// the compute submit `side_waits` named; else `dtod`s in order.
+    fn dtod_side_many(&self, copies: &[(u64, u64, usize)]) -> anyhow::Result<()> {
+        if self.0.tq.is_none() {
+            for &(s, d, n) in copies { self.dtod(&Buf::new(s, n, ()), 0, &Buf::new(d, n, ()), 0, n)?; }
+            return Ok(());
+        }
+        let mut st = self.0.st();
+        ensure!(!st.beside, "dtod_side_many inside beside");
+        let mut runs: Vec<((vk::Buffer, vk::Buffer), Vec<vk::BufferCopy>)> = vec![];
+        let mut bytes = 0;
+        for &(s, d, n) in copies {
+            let (sb, so) = st.find(s, n)?;
+            let (db, d_o) = st.find(d, n)?;
+            let r = vk::BufferCopy::default().src_offset(so).dst_offset(d_o).size(n as u64);
+            match runs.last_mut() { Some(x) if x.0 == (sb, db) => x.1.push(r), _ => runs.push(((sb, db), vec![r])) }
+            bytes += n;
+        }
+        let cb = self.0.topen(&mut st)?;
+        for ((sb, db), rs) in &runs { unsafe { self.0.dev.cmd_copy_buffer(cb, *sb, *db, rs) }; }
+        crate::backend::SIDE_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+    /// The compute work queued so far is submitted; the mark is the value it signals on `csem`.
+    fn main_mark(&self) -> anyhow::Result<usize> {
+        let mut st = self.0.st();
+        ensure!(st.rec.is_none() && !st.batch && !st.beside, "main_mark inside a graph, batch or beside");
+        let _ = self.0.cb(&mut st)?;
+        self.0.submit(&mut st, None, false)?;
+        Ok(st.cval as usize)
+    }
+    /// The next compute submit waits for the transfer queue to reach mark `m` (`side_mark`).
+    fn main_waits(&self, m: usize) -> anyhow::Result<()> {
+        if self.0.tq.is_none() { return Ok(()); }
+        let mut st = self.0.st();
+        st.twait = st.twait.max(m as u64);
+        Ok(())
+    }
+    /// The next transfer submit starts after compute submit `m` (`main_mark`).
+    fn side_waits(&self, m: usize) -> anyhow::Result<()> {
+        if self.0.tq.is_none() { return Ok(()); }
+        let mut st = self.0.st();
+        st.bwait = m as u64;
+        Ok(())
+    }
+    /// The open transfer command buffer is submitted; the mark is the value it signals on `tsem`.
+    fn side_mark(&self) -> anyhow::Result<usize> {
+        if self.0.tq.is_none() { return Ok(0); }
+        let mut st = self.0.st();
+        self.0.tsubmit(&mut st)?;
+        Ok(st.tval as usize)
+    }
+    /// The open command buffer ends with a barrier to host reads and is submitted; the mark is the value it signals
+    /// on `csem`, which `wait_mark` waits for without recycling anything (the next full wait does that).
+    fn submit_mark(&self) -> anyhow::Result<u64> {
+        let mut st = self.0.st();
+        ensure!(st.rec.is_none() && !st.batch && !st.beside, "submit_mark inside a graph, batch or beside");
+        let cb = self.0.cb(&mut st)?;
+        self.0.barrier(cb, true);
+        self.0.submit(&mut st, None, false)?;
+        Ok(st.cval)
+    }
+    fn wait_mark(&self, m: u64) -> anyhow::Result<()> {
+        unsafe { self.0.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.0.csem]).values(&[m]), u64::MAX) }?;
+        Ok(())
     }
     fn beside_join(&self) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return Ok(()); }
@@ -1746,6 +2009,7 @@ impl Backend for Vk {
         self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
     }
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        if act == 0 && self.gemm_h(w, n, x, x_stride, y, y_stride)? { return Ok(()); }
         self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
     fn int8_gemm(&self, ty: GgmlType) -> bool { Vk::mmq(self, ty) }
@@ -1900,16 +2164,51 @@ impl Backend for Vk {
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
-    fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("relu_sqr", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32), &lim]) }
+    fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        // Elementwise: launches of at most 65535 workgroups (the guaranteed grid size) in turn.
+        const STEP: usize = 65535 * 256;
+        for at in (0..n).step_by(STEP) { self.run("relu_sqr", &[], [(n - at).min(STEP).div_ceil(256), 1, 1], &[&(x + 4 * at as u64), &((n - at).min(STEP) as u32), &lim])?; }
+        Ok(())
+    }
+    // The `moe_f8` variant with tiles of 256 rows sets the shared memory asked of the device.
+    fn moe_f8_ok(&self) -> bool {
+        self.0.coop_f8 && spv_smem::shared_bytes("moe_f8_256", &[], 0).is_ok_and(|b| b <= self.0.smem_limit)
+    }
+    fn quant_f8(&self, x: u64, xs: usize, f16: bool, idx: u64, cols: usize, n: usize, q: u64, qs: usize, s: u64) -> anyhow::Result<()> {
+        ensure!(self.0.coop_f8 && cols % 4 == 0 && xs % 4 == 0 && qs % 4 == 0 && qs >= 2 * cols && n <= 65535, "quant_f8: {n} rows of {cols}");
+        if n == 0 { return Ok(()); }
+        self.run("quant_f8", &[], [n, 1, 1], &[&x, &q, &s, &idx, &(cols as u32), &(xs as u32), &((qs / 4) as u32), &(f16 as u32)])
+    }
+    fn moe_f8(&self, tiles: u64, n_tiles: usize, big: bool, rows: usize, cols: usize, x: u64, xs: usize, s: u64, xrow: u64, y: u64, ys: usize, lim: Option<f32>) -> anyhow::Result<()> {
+        ensure!(self.moe_f8_ok() && cols % 64 == 0 && xs % 16 == 0 && xs >= 2 * cols && rows % 8 == 0 && ys % 8 == 0 && n_tiles <= 65535, "moe_f8: {rows} x {cols}, {n_tiles} tiles");
+        if n_tiles == 0 { return Ok(()); }
+        let (act, lim) = (lim.is_some() as u32, lim.unwrap_or(0.0));
+        let args: [&dyn Arg; 11] = [&tiles, &x, &s, &xrow, &y, &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &act, &lim];
+        self.run(if big { "moe_f8_256" } else { "moe_f8" }, &[], [rows.div_ceil(128), n_tiles, 1], &args)
+    }
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
     }
     fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
         self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &(n as u32)])
     }
+    fn nemo_read_rows(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, rows: usize) -> anyhow::Result<()> {
+        ensure!(rows <= 65535, "nemo_read_rows: {rows} tokens in one launch");
+        self.run("nemo_read", &[], [1, rows, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
+    }
+    fn nemo_write_rows(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize, rows: usize) -> anyhow::Result<()> {
+        ensure!(rows <= 65535, "nemo_write_rows: {rows} tokens in one launch");
+        self.run("nemo_write", &[], [n.div_ceil(256), rows, 1], &[&x, &mix, &wr, &u, &(n as u32)])
+    }
     fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
         anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
         self.run("nemo_kv", &[], [1, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
+    }
+    fn nemo_kv_rows(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, wi: u64, wo: u64, hk: [u64; 3],
+                    nt: usize, hd: usize, id: usize, ih: usize, eps: f32, ws: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(id <= 256 && ih <= 256 && hd % 2 == 0 && nt <= 65535, "nemo_kv_rows: {nt} rows of {hd} and {id} are over the kernel's limits");
+        if nt == 0 { return Ok(()); }
+        self.run("nemo_kv_rows", &[], [nt, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &wi, &wo, &hk[0], &hk[1], &hk[2], &(hd as u32), &(id as u32), &(ih as u32), &eps, &ws])
     }
     fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
@@ -1935,16 +2234,18 @@ impl Backend for Vk {
                  &(h as u32), &(dk as u32), &(dv as u32), &(r as u32), &scale, &eps, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])
     }
     fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
+        ensure!(nt <= 65535, "nemo_conv_chunk: {nt} tokens in one launch");
         self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), nt, 1], &[&qkv, &st, &w, &y, &(ch as u32), &(nt as u32), &(nn as u32), &0u32])
     }
     fn nemo_conv_state(&self, qkv: u64, st: u64, ch: usize, nt: usize) -> anyhow::Result<()> {
         self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), 1, 1], &[&qkv, &st, &0u64, &0u64, &(ch as u32), &(nt as u32), &0u32, &1u32])
     }
-    fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+    fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, rec: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_scan: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
-        self.run("nemo_gdp_scan", &[], [h * dv / 4, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o,
-                 &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
+        ensure!(nt <= 65535, "nemo_gdp_scan: {nt} tokens in one launch");
+        self.run("nemo_gdp_gram", &[], [h, nt, 1], &[&mixed, &al, &be, &dtb, &a, &rec, &(h as u32), &(ch as u32), &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
+        self.run("nemo_gdp_scan", &[], [h * dv / 4, 1, 1], &[&mixed, &rec, &gt, &s, &o, &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("swiglu_clamp", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32), &lim]) }
@@ -2075,8 +2376,67 @@ impl Backend for Vk {
     }
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
+        ensure!(nt <= 65535, "attn_sel: {nt} queries in one launch");
+        // One K/V head for more than 8 query heads (NemoChonk): attn_sel.comp would hold every head's query in shared
+        // memory, so these take a kernel that keeps the queries in registers; it reads plain f16 rows only.
+        if nkv == 1 && per > 8 {
+            ensure!(per % 8 == 0 && per <= 32 && hd % 32 == 0 && hd <= 256 && self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0,
+                "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd} (or a non-f16 cache)");
+            // NemoChonk's 16 heads of 256 on cooperative matrices (`attn_sel_cm`: f16 Q and softmax weights, f32 sums;
+            // 4e-4 relative to attn_sel_wide on a real layer). A device or driver that refuses the kernel keeps
+            // attn_sel_wide (said once).
+            if nh == 16 && hd == 256 && self.0.coop && self.0.vote && !ATTN_CM_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+                match self.run("attn_sel_cm", &[], [nt, 1, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(ns as u32), &scale]) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => if !ATTN_CM_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) { crate::say!("warning: vulkan: attn_sel_cm refused ({e}); attention over key lists in f32"); },
+                }
+            }
+            return self.run("attn_sel_wide", &[0, (nh / 8) as u32, (hd / 32) as u32], [nt, 1, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(nh as u32), &(ns as u32), &scale]);
+        }
         ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && (1..=8).contains(&per), "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
         self.run("attn_sel", &[0, hd as u32, per as u32, (32 * per) as u32], [nt, nkv, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(nh as u32), &(nkv as u32), &(ns as u32), &scale])
+    }
+    fn idx_score(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        // The 8 queries of a workgroup sit in shared memory: 8 * nh * hd floats, 32 KB at most.
+        ensure!(hd % 4 == 0 && hd <= 256 && (1..=4).contains(&nh) && nt <= nk && nt <= 8 * 65535 && nk <= 256 * 65535 && nt * nk < 1 << 32,
+            "idx_score: {nh} heads of {hd} ({nt} queries, {nk} keys) unsupported");
+        if nt == 0 { return Ok(()); }
+        self.run("idx_score", &[0, nh as u32, (hd / 4) as u32], [nk.div_ceil(256), nt.div_ceil(8), 1], &[&q, &w, &k, &out, &(nt as u32), &(nk as u32)])
+    }
+    fn idx_score_f16_keys(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        // A prompt chunk with NemoChonk's 4 heads of 128 on cooperative matrices (`idx_score_cm`), 64 queries a call:
+        // the keys are on the f16 grid (the caller's promise: the indexer cache's); each query head vector is scaled by a power of two
+        // (its largest |value| into [2^14, 2^15), undone exactly), then each value goes in as hi = f16(q) plus
+        // lo = f16(q - hi), so a product with a key misses only q - hi - lo: at most 2^-22 |q|, or 2^-40 of the
+        // vector's largest |value| where lo is a subnormal half (the f32 path: 2^-24 |q k| a product). The sums run
+        // in another order than here. A device or driver that refuses the kernel keeps `idx_score` (said once).
+        if nt >= 16 && nt <= nk && nk <= 256 * 65535 && nt * nk < 1 << 32 && nh == 4 && hd == 128 && self.0.coop && self.0.vote {
+            let cm = || -> anyhow::Result<()> {
+                for r0 in (0..nt).step_by(64) {
+                    let rows = (nt - r0).min(64);
+                    let (qa, wa, oa) = (q + (4 * r0 * nh * hd) as u64, w + (4 * r0 * nh) as u64, out + (4 * r0 * nk) as u64);
+                    self.run("idx_score_cm", &[], [128, 1, 1], &[&qa, &wa, &k, &oa, &((nk - nt + r0) as u32), &(rows as u32), &(nk as u32)])?;
+                    IDX_SCORE_CM_RUNS.with(|c| c.set(c.get() + 1));
+                }
+                Ok(())
+            };
+            // A refusal comes from the pipeline, at the first call, before anything is queued; the f32 kernel then
+            // writes all the scores.
+            match cm() {
+                Ok(()) => return Ok(()),
+                Err(e) => if !CM_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) { crate::say!("warning: vulkan: idx_score_cm refused ({e}); indexer scores in f32"); },
+            }
+        }
+        self.idx_score(q, w, k, out, nt, nk, nh, hd)
+    }
+    fn idx_select(&self, score: u64, idx: u64, cnt: u64, rows: usize, base: usize, sst: usize, top: usize, ns: usize) -> anyhow::Result<()> {
+        // The compaction packs a tile's counts in 16 bits; the row and its keys index in 32 bits, and a row's key count
+        // (the last row's: base + rows) must stay an i32 (`cnt`) and leave the 1024-key steps room below 2^32.
+        ensure!(self.0.sel1024, "idx_select: the device lacks 1024-thread workgroups or subgroup ballot and vote");
+        ensure!(rows <= 65535 && top > 0 && top <= ns && base + rows <= sst && base + rows <= i32::MAX as usize && rows * sst < 1 << 32 && rows * ns < 1 << 32,
+            "idx_select: {rows} rows from {base} (stride {sst}, top {top}, list {ns}) unsupported");
+        if rows == 0 { return Ok(()); }
+        self.run("idx_select", &[], [rows, 1, 1], &[&score, &idx, &cnt, &(base as u32), &(sst as u32), &(top as u32), &(ns as u32)])
     }
     fn vit_norm(&self, x: u64, out: u64, w: u64, b: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("vit_norm", &[], [rows, 1, 1], &[&x, &out, &w, &b, &(n as u32), &eps])
@@ -2133,8 +2493,17 @@ impl Backend for Vk {
             &(interleave as u32), &(dk as u32), &(dv as u32), &scale, &(t as u32), &(ych as u32), &(nsnap as u32)])
     }
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
-        self.run("conv_seq", &[], [(t * ch).div_ceil(256), 1, 1], &[&qkv, &state, &w, &y, &(ch as u32), &(kw as u32), &(t as u32)])?;
-        self.run("conv_state", &[], [ch.div_ceil(256), 1, 1], &[&qkv, &state, &snap, &(ch as u32), &(kw as u32), &(t as u32), &(nsnap as u32)])
+        // In runs of tokens that keep the grid within 65535 workgroups (the guaranteed size): each run leaves the
+        // state at its end for the next, so the result is the one long launch's. The snapshots are the first run's.
+        let step = (65535 * 256 / ch.max(1)).max(1);
+        ensure!(t <= step || nsnap < step, "conv_seq: {nsnap} snapshots over runs of {step} tokens");
+        for t0 in (0..t).step_by(step) {
+            let (m, off) = (step.min(t - t0), 4 * (t0 * ch) as u64);
+            let (sn, ns) = if t0 == 0 { (snap, nsnap) } else { (0, 0) };
+            self.run("conv_seq", &[], [(m * ch).div_ceil(256), 1, 1], &[&(qkv + off), &state, &w, &(y + off), &(ch as u32), &(kw as u32), &(m as u32)])?;
+            self.run("conv_state", &[], [ch.div_ceil(256), 1, 1], &[&(qkv + off), &state, &sn, &(ch as u32), &(kw as u32), &(m as u32), &(ns as u32)])?;
+        }
+        Ok(())
     }
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()> {
         self.run("dflash2_conv", &[], [h.div_ceil(256), t, 1], &[&x, &dyn_w, &base, &out, &(h as u32), &(gs as u32), &(k as u32), &(t as u32), &(part as u32)])
@@ -2193,7 +2562,15 @@ impl Backend for Vk {
         Ok(())
     }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {
-        self.run("moe_combine_seq", &[], [(t * n).div_ceil(256), 1, 1], &[&x, &ye, &wts, &inv, &sh, &sg, &(k as u32), &(n as u32), &(t as u32)])
+        // In runs of tokens that keep the grid within 65535 workgroups; `ye` is addressed through `inv`.
+        let step = (65535 * 256 / n.max(1)).max(1);
+        let at = |a: u64, per: usize, t0: usize| if a == 0 { 0 } else { a + 4 * (t0 * per) as u64 };
+        for t0 in (0..t).step_by(step) {
+            let m = step.min(t - t0);
+            self.run("moe_combine_seq", &[], [(m * n).div_ceil(256), 1, 1], &[&at(x, n, t0), &ye, &at(wts, k, t0), &at(inv, k, t0), &at(sh, n, t0), &at(sg, 1, t0),
+                &(k as u32), &(n as u32), &(m as u32)])?;
+        }
+        Ok(())
     }
     fn norm_gate(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, eps: f32) -> anyhow::Result<()> {
         self.run("norm_gate", &[], [heads, 1, 1], &[&o, &w, &z, &(n as u32), &eps, &0u64, &0u32])
