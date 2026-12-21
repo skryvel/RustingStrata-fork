@@ -2320,12 +2320,26 @@ pub(crate) mod dev {
                 }
             }
             let maxp = meta.iter().map(|m| m.3).max().unwrap_or(0);
+            // main's single-token decode (94932c07, under STRATA_NEMO_FAST): with one token and one pair an expert, a
+            // unit's ups and downs run as two `moe_gemv`s over expert ids (base, stride, ids from `expert_offsets`)
+            // instead of the tiled GEMMs. Per unit: up base and stride, down base and stride, its ids' place in `gv_ids`.
+            let gv_ok = nt == 1 && !f8 && matches!(p.be.name(), "cuda" | "vulkan") && crate::nemochonk::forward::fast();
+            let mut gv_ids: Vec<i32> = vec![];
+            let gv: Vec<Option<(u64, usize, u64, usize, usize)>> = units.iter().map(|&(a, b)| {
+                if !gv_ok || order[a..b].iter().any(|&i| its[i].1.len() != 1) { return None; }
+                let (us, ds): (Vec<u64>, Vec<u64>) = order[a..b].iter().map(|&i| (at_of[2 * i], at_of[2 * i + 1])).unzip();
+                let ((ub, ust, uid), (db, dst, did)) = (expert_offsets(&us)?, expert_offsets(&ds)?);
+                let at = gv_ids.len();
+                gv_ids.extend(uid);
+                gv_ids.extend(did);
+                Some((ub, ust, db, dst, at))
+            }).collect();
             // The part's scratch: the tables, then the sums (zeroed; none when they go to `out`), a unit's activation
             // rows (halves for `moe_f8`) and its down rows; for `moe_f8` also the E4M3 rows of x and of a unit's
-            // activations (two E4M3 parts a row), and their scales.
+            // activations (two E4M3 parts a row), and their scales; last the GEMV units' expert ids.
             let q8 = |n: usize| if f8 { n } else { 0 };
             let (sb, o) = sections(p, &[4 * (ints + np + 2 * nu * nt * k), if out.is_some() { 0 } else { 4 * nt * nl }, (if f8 { 2 } else { 4 }) * maxp * nf, 4 * maxp * nl,
-                q8(2 * maxp * uc), q8(4 * maxp), q8(2 * maxp * nf), q8(4 * maxp)])?;
+                q8(2 * maxp * uc), q8(4 * maxp), q8(2 * maxp * nf), q8(4 * maxp), 4 * gv_ids.len()])?;
             let xb = match x { Rows::Host(x) if x.len() > p.x.len() / 4 => Some(p.be.alloc(4 * x.len()).ok()?), _ => None };
             let xa = match x { Rows::Host(_) => xb.as_ref().unwrap_or(&p.x).addr(), Rows::Dev { addr, .. } => addr };
             let (ia, ya) = (|i: usize| sb.addr() + 4 * i as u64, |i: usize| sb.addr() + o[i] as u64);
@@ -2336,13 +2350,20 @@ pub(crate) mod dev {
             p.be.put(&xrow, &sb, ints).ok()?;
             p.be.put(&wts, &sb, ints + np).ok()?;
             p.be.put(&inv, &sb, ints + np + nu * nt * k).ok()?;
+            if !gv_ids.is_empty() { p.be.put(&gv_ids, &sb, o[8] / 4).ok()?; }
             // The sums start at zero, cleared on the device rather than uploaded.
             p.be.memset(&Buf::new(sum, 4 * nt * nl, out.cloned().unwrap_or_else(|| sb.clone()))).ok()?;
             let t1 = std::time::Instant::now();
             let run = |u: usize| -> Option<()> {
                 let (t0, nn, p0, pn, nb) = meta[u];
                 if nn == 0 { return Some(()); }
-                if f8 {
+                if let Some((ub, ust, db, dst, at)) = gv[u] {
+                    // pn experts, one pair each: x[0] to every up, then activation row j to down j.
+                    let ids = ya(8) + 4 * at as u64;
+                    p.be.moe_gemv(ut, ur, uc, ub, ust, ids, pn, xa, uc, pn, ya(2), None, 0).ok()?;
+                    p.be.relu_sqr(ya(2), pn * nf, lim).ok()?;
+                    p.be.moe_gemv(dt, dr, dc, db, dst, ids + 4 * pn as u64, pn, ya(2), nf, 1, ya(3), None, 0).ok()?;
+                } else if f8 {
                     // The unit's x rows in pair order to E4M3, the ups with the squared ReLU in their epilogue (halves),
                     // its rows to E4M3, the downs; the 256-row tiles first, then the others.
                     p.be.quant_f8(xa, uc, false, ia(ints + p0), uc, pn, ya(4), 2 * uc, ya(5)).ok()?;
