@@ -1732,8 +1732,14 @@ impl<'a> NemoModel<'a> {
         let wscale = 1.0 / ((id * ih) as f32).sqrt();
         let scale = 1.0 / (hd as f32).sqrt();
         let t_core = std::time::Instant::now();
-        // Past `idx_top_k` keys: the indexer and the attention on the GPU, over the rows it keeps on the card.
-        if sel_on && self.gpu_attention(nt) {
+        // Past `idx_top_k` keys: the indexer and the attention on the GPU, over the rows it keeps on the card. Lab
+        // (STRATA_NEMO_CARD_DECODE=1): also a decode token past the 32,768 keys `nemo_sparse` takes, with an f16 cache;
+        // the rows decode added before come up on the first call (`rows_room`).
+        let card_decode = p0 + nt > 32768 && fast() && self.gpu_select()
+            && std::env::var("STRATA_NEMO_CARD_DECODE").as_deref() == Ok("1")
+            && !self.dumping() && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
+            && crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "vulkan");
+        if sel_on && (self.gpu_attention(nt) || card_decode) {
             match self.attention_prompt(il, qp, iq, iw, p0, kv, try_sel) {
                 Some(a) => {
                     ATT_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
