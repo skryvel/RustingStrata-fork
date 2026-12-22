@@ -1735,7 +1735,8 @@ impl<'a> NemoModel<'a> {
         // Past `idx_top_k` keys: the indexer and the attention on the GPU, over the rows it keeps on the card. Lab
         // (STRATA_NEMO_CARD_DECODE=1): also a decode token past the 32,768 keys `nemo_sparse` takes, with an f16 cache;
         // the rows decode added before come up on the first call (`rows_room`).
-        let card_decode = p0 + nt > 32768 && fast() && self.gpu_select()
+        let from = std::env::var("STRATA_NEMO_CARD_DECODE_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(32768usize);
+        let card_decode = p0 + nt > from && fast() && self.gpu_select()
             && std::env::var("STRATA_NEMO_CARD_DECODE").as_deref() == Ok("1")
             && !self.dumping() && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
             && crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "vulkan");
